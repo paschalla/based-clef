@@ -71,10 +71,16 @@ LOG_DIR = _resolve_log_dir()
 
 def load_env(path: Path | None = None) -> None:
     """Load KEY=value lines into os.environ (existing env wins)."""
-    candidates = [path] if path is not None else [
-        _resolve_env_path(),
-        Path("~/.config/decision/env").expanduser(),
-    ]
+    explicit = os.environ.get("BASED_CLEF_ENV") or os.environ.get("DECISION_ENV")
+    if path is not None:
+        candidates = [path]
+    elif explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        candidates = [
+            _resolve_env_path(),
+            Path("~/.config/decision/env").expanduser(),
+        ]
     seen: set[Path] = set()
     for p in candidates:
         if p is None or p in seen or not p.exists():
