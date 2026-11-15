@@ -322,6 +322,19 @@ class Agent:
                 else:
                     payload = {"ok": bool(txt), "value": txt or None, "save": save}
         self._answer_queue.put_nowait(payload)
+        # Support sequential MCP callers where browser_task already returned awaiting_input
+        if self._step_task is None or self._step_task.done():
+            p_ask = self.pending_ask or {}
+            if p_ask.get("kind") == "value" and p_ask.get("name") and payload.get("ok") and payload.get("value"):
+                key = str(p_ask["name"])
+                val = str(payload["value"])
+                self._prequeued_data[key] = val
+                if save:
+                    save_secrets({key: val})
+            else:
+                self._prequeued_answers.append(payload)
+            self.awaiting_input = False
+            self.pending_ask = None
         return payload
 
     def add_note(self, text: str, remember: bool = True) -> None:
