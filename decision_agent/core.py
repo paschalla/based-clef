@@ -409,14 +409,22 @@ class ClefClient:
 
 
 class LLMClient:
-    """Streaming chat via Workers AI's OpenAI-compatible endpoint."""
+    """Streaming chat via Workers AI or any OpenAI-compatible endpoint (`OPENAI_BASE_URL`)."""
 
     def __init__(self, cfg: Config, tel: Telemetry, http: httpx.AsyncClient | None = None) -> None:
         self.cfg, self.tel = cfg, tel
         self.http = http or _make_http_client(timeout=httpx.Timeout(120, connect=10))
 
     def _url(self) -> str:
+        if self.cfg.openai_base_url:
+            return f"{self.cfg.openai_base_url.rstrip('/')}/chat/completions"
         return f"{self.cfg.base_url}/accounts/{self.cfg.account_id}/ai/v1/chat/completions"
+
+    def _headers(self) -> dict[str, str]:
+        token = self.cfg.openai_api_key if self.cfg.openai_base_url else self.cfg.api_token
+        if not token and self.cfg.api_token:
+            token = self.cfg.api_token
+        return {"Authorization": f"Bearer {token}"} if token else {}
 
     async def stream(self, model: str, messages: list[dict], **kw) -> AsyncIterator[str]:
         body = {"model": model, "messages": messages, "stream": True, **kw}
@@ -424,7 +432,7 @@ class LLMClient:
         self.tel.stream_begin()
         try:
             async with self.http.stream("POST", self._url(), json=body,
-                                        headers={"Authorization": f"Bearer {self.cfg.api_token}"}) as r:
+                                        headers=self._headers()) as r:
                 if r.status_code >= 400:
                     txt = (await r.aread()).decode(errors="replace")[:300]
                     self.tel.emit("error", f"llm HTTP {r.status_code}: {txt}")

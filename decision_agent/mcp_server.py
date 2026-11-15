@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any
 
 try:
@@ -23,11 +24,24 @@ _runtime = None
 _lock = asyncio.Lock()
 
 
+def _resolve_browser_headless() -> bool:
+    """Default headless=True only for browser driver unless overridden by env."""
+    raw = os.environ.get("BASED_CLEF_HEADLESS")
+    if raw is None:
+        raw = os.environ.get("DECISION_HEADLESS")
+    if raw is None:
+        return True
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_runtime() -> Any:
     global _runtime
     if _runtime is None:
         cfg = Config.from_env()
-        cfg.headless = True
+        if cfg.driver == "desktop":
+            cfg.headless = False
+        else:
+            cfg.headless = _resolve_browser_headless()
         _runtime = build(cfg)
     return _runtime
 
@@ -45,16 +59,23 @@ def compile_intent(task: str, url: str | None = None) -> str:
 
 
 @mcp.tool()
-async def browser_task(task: str, url: str | None = None, data: dict[str, str] | None = None) -> str:
+async def browser_task(
+    task: str,
+    url: str | None = None,
+    data: dict[str, str] | None = None,
+    headless: bool | None = None,
+) -> str:
     """Execute a web navigation and interaction task in the browser.
 
     Args:
         task: Natural language description or `->` shorthand (e.g. 'Search wikipedia.org for Alan Turing and open article').
         url: Optional starting URL (auto-extracted from task if omitted).
         data: Optional key-value inputs to fill in forms (e.g. {'email': 'user@domain.com'}).
+        headless: Optional override for browser headless mode (defaults to BASED_CLEF_HEADLESS or True).
     """
     async with _lock:
         rt = get_runtime()
+        rt.cfg.headless = _resolve_browser_headless() if headless is None else bool(headless)
         await rt.set_driver("browser")
         ok = await rt.run_task(task, data or {}, url)
         stats = rt.tel.stats
@@ -63,16 +84,29 @@ async def browser_task(task: str, url: str | None = None, data: dict[str, str] |
 
 
 @mcp.tool()
-async def desktop_task(task: str, data: dict[str, str] | None = None) -> str:
+async def desktop_task(
+    task: str,
+    data: dict[str, str] | None = None,
+    window: str | None = None,
+) -> str:
     """Execute a native Linux desktop application automation task (X11 / AT-SPI).
 
     Args:
         task: Natural language description of what to do on the desktop.
         data: Optional key-value inputs for text entry.
+        window: Optional target X11 window substring (defaults to Config.target_window).
     """
     async with _lock:
         rt = get_runtime()
+        # Never force headless on X11 desktop tasks; preserve DISPLAY=:0.
+        rt.cfg.headless = False
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ["DISPLAY"] = ":0"
+        if window:
+            rt.cfg.target_window = window
         await rt.set_driver("desktop")
+        if window and hasattr(rt.driver, "target_window"):
+            rt.driver.target_window = window
         ok = await rt.run_task(task, data or {}, None)
         stats = rt.tel.stats
         res_str = "SUCCESS" if ok else "FAILED"

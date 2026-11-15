@@ -154,6 +154,9 @@ def build(cfg: Config | None = None) -> Runtime:
     if cfg.offline:
         clef: ClefClient | HeuristicClefClient = HeuristicClefClient(cfg, tel)
         llm: LLMClient | HeuristicLLMClient = HeuristicLLMClient(cfg, tel)
+    elif not (cfg.account_id and cfg.api_token) and cfg.openai_base_url:
+        clef = HeuristicClefClient(cfg, tel)
+        llm = LLMClient(cfg, tel)
     else:
         clef, llm = ClefClient(cfg, tel), LLMClient(cfg, tel)
     drv = _make_driver(cfg, tel)
