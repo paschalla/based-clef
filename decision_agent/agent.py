@@ -380,6 +380,12 @@ class Agent:
                 self.tel.stats.state = prev
 
         # 2. Non-interactive execution (MCP, daemon, or subprocess with closed stdin)
+        if self._prequeued_answers:
+            ans_pre = self._prequeued_answers.pop(0)
+            self.awaiting_input = False
+            self.pending_ask = None
+            return ans_pre
+
         policy = self.cfg.effective_on_ask()
         if policy == "deny":
             # In headless non-interactive mode, sensitive/OAuth/value gates immediately enter awaiting_input
