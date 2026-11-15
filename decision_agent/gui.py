@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import os
 import subprocess
 import threading
 import tkinter as tk
