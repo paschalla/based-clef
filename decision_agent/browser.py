@@ -475,9 +475,10 @@ class BrowserDriver:
                 if self.tel is not None:
                     self.tel.emit("close", f"browser closed ({reason}, {lived_s:.2f}s)", **rec)
 
-    async def goto(self, url: str, *, timeout_ms: int = 15000, quiet_ms: int = 500) -> ReadyReport:
+    async def goto(self, url: str, *, timeout_ms: int = 15000, quiet_ms: int = 500, retries: int = 3) -> ReadyReport:
         assert self.page is not None, "BrowserDriver not started"
-        backoffs = (0.5, 1.5, 4.0)
+        all_backoffs = (0.5, 1.5, 4.0)
+        backoffs = all_backoffs[: max(0, retries)]
         last_exc: Exception | None = None
         last_code = "UNKNOWN"
         attempts = 0

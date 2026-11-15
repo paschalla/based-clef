@@ -19,6 +19,17 @@ SENSITIVE_STAGE_RE = re.compile(
     re.I,
 )
 
+_URL_RE = re.compile(r"\b((?:https?|file)://[^\s<>\"')]+)", re.I)
+# Match bare domains like `wikipedia.org` or `console.groq.com/keys` NOT preceded by `@` (emails)
+_DOMAIN_RE = re.compile(
+    r"(?<![@\w/])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"\.(?:com|org|net|io|ai|dev|app|edu|gov|co|uk|de|fr|xyz|sh|gg|me|info)(?:/[^\s<>\"'),;]*)?)",
+    re.I,
+)
+_EMAIL_RE = re.compile(r"\b([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)\b")
+_PIPELINE_SPLIT_RE = re.compile(r"\s*(?:->|=>|»|\|\|)\s*")
+_NUMBERED_SPLIT_RE = re.compile(r"(?:^|\s+)(?:\d+[\.\)]\s+)")
+
 
 def _is_sensitive_text(text: str) -> bool:
     return bool(SENSITIVE_STAGE_RE.search(text or ""))

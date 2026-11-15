@@ -1,22 +1,46 @@
-"""Core: config, telemetry (100-line ring + JSONL log), Clef, streaming-LLM, and offline heuristic clients."""
+"""Core: config, telemetry (100-line ring + JSONL log), Clef, OpenAI System-1, streaming-LLM, and offline clients."""
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, AsyncIterator, Callable
-import httpx
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
+from typing import Any, AsyncIterator, Callable
 import urllib.request
+
+import httpx
 
 
 # ===== config =====
 
 APP_NAME = "based-clef"
+
+SENSITIVE_WORD_RE = re.compile(
+    r"\b(?:pay|payment|buy|purchase|delete|remove|send|checkout|transfer|unsubscribe)\b"
+    r"|\b(?:submit|place)\s+order\b"
+    r"|\bconfirm\s+(?:order|payment|purchase|deletion|transfer)\b"
+    r"|\bcancel\s+subscription\b",
+    re.I,
+)
+
+
+def is_sensitive_label(text: str) -> bool:
+    """Whole-word sensitive matcher (avoids substring false positives like display/sender/Confirm password)."""
+    return bool(SENSITIVE_WORD_RE.search(text or ""))
+
+
+class BackendUnreachableError(RuntimeError):
+    """Raised during preflight before launching a browser when the configured inference backend cannot be reached."""
+
+    def __init__(self, backend: str, detail: str) -> None:
+        self.backend = backend
+        self.detail = detail
+        super().__init__(f"Backend '{backend}' unreachable: {detail}")
 
 
 def _resolve_env_path() -> Path:
@@ -100,7 +124,6 @@ def _make_http_client(timeout: float | httpx.Timeout) -> httpx.AsyncClient:
 class Config:
     account_id: str = ""
     api_token: str = ""
-    # Base URL is overridable so a self-hosted Jev-compatible server can be dropped in later.
     base_url: str = "https://api.cloudflare.com/client/v4"
     decision_model: str = "@cf/cloudflare/clef-flash"
     rewriter_model: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
@@ -109,7 +132,7 @@ class Config:
     max_attempts: int = 3            # Clef attempts per step before LLM decides
     max_steps: int = 25              # total step budget per task
     sensitive_threshold: float = 0.5 # Clef yes/no 'irreversible/sensitive?' gate
-    ask_timeout: float = 120.0       # seconds before an unanswered prompt auto-denies
+    ask_timeout: float = 120.0       # seconds before an unanswered prompt times out
     max_elements: int = 80           # element list cap (keeps state under Clef context)
     log_lines: int = 100             # ring buffer length for UI + on-disk tail
     headless: bool = False
@@ -119,7 +142,7 @@ class Config:
     image_quality: int = 60
     highlight: bool = False
     highlight_delay: float = 0.3
-    step_delay: float = 1.0          # pause after every action, for human observability while testing
+    step_delay: float = -1.0         # -1 sentinel -> 0.0 headless, 0.6 visible (observability pause only)
     highlight_decay: float = 1.5     # seconds the target outline takes to fade (0 = no outline)
     highlight_color: str = "#ff33cc"
     highlight_thickness: int = 4
@@ -132,6 +155,43 @@ class Config:
     save_playbook: str = ""          # optional path to export verified playbook JSON
     openai_base_url: str = ""        # optional OpenAI-compatible VLM/LLM base URL (e.g. http://aw:4444/v1)
     openai_api_key: str = ""         # optional API key for openai_base_url
+    interactive: bool | None = None  # None -> auto (stdin.isatty() for CLI, False for MCP)
+    on_ask: str = ""                 # "" -> auto ("wait" when visible + non-interactive, "deny" when headless)
+    user_data_dir: str | None = None # None -> "~/.config/based-clef/chrome_profile" when visible, ephemeral headless
+    linger_s: float | None = None    # None -> 4.0s when visible, 0.0s when headless
+    keep_open: bool = False          # never auto-close browser window when True
+    hud: bool | None = None          # None -> default on when not headless
+    surface: str = "cli"             # cli | mcp | studio | ipc | gui | test
+
+    def __post_init__(self) -> None:
+        self._step_delay_explicit = self.step_delay >= 0.0
+        if self.step_delay < 0.0:
+            self.step_delay = 0.0 if self.headless else 0.6
+
+    def effective_step_delay(self) -> float:
+        if getattr(self, "_step_delay_explicit", False):
+            return max(0.0, float(self.step_delay))
+        return 0.0 if self.headless else 0.6
+
+    def effective_linger_s(self) -> float:
+        if self.linger_s is not None:
+            return max(0.0, float(self.linger_s))
+        return 0.0 if self.headless else 4.0
+
+    def effective_on_ask(self) -> str:
+        if self.on_ask in ("wait", "deny", "hint"):
+            return self.on_ask
+        return "deny" if self.headless else "wait"
+
+    def resolved_user_data_dir(self) -> str | None:
+        if self.headless:
+            return None
+        if self.user_data_dir is not None:
+            val = self.user_data_dir.strip()
+            if not val or val.lower() in ("none", "ephemeral", "false", "0"):
+                return None
+            return str(Path(val).expanduser())
+        return str(Path("~/.config/based-clef/chrome_profile").expanduser())
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -150,6 +210,8 @@ class Config:
         c.ask_timeout = float(_env_get("BASED_CLEF_ASK_TIMEOUT", "DECISION_ASK_TIMEOUT", c.ask_timeout))
         if _env_has("BASED_CLEF_HEADLESS", "DECISION_HEADLESS"):
             c.headless = str(_env_get("BASED_CLEF_HEADLESS", "DECISION_HEADLESS", "")).lower() in ("1", "true", "yes", "on")
+            if not c._step_delay_explicit:
+                c.step_delay = 0.0 if c.headless else 0.6
         if _env_has("BASED_CLEF_DRIVER", "DECISION_DRIVER"):
             c.driver = str(_env_get("BASED_CLEF_DRIVER", "DECISION_DRIVER", c.driver))
         if _env_has("BASED_CLEF_VISION", "DECISION_VISION"):
@@ -163,7 +225,8 @@ class Config:
         if _env_has("BASED_CLEF_HIGHLIGHT_DELAY", "DECISION_HIGHLIGHT_DELAY"):
             c.highlight_delay = float(_env_get("BASED_CLEF_HIGHLIGHT_DELAY", "DECISION_HIGHLIGHT_DELAY", c.highlight_delay))
         if _env_has("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY"):
-            c.step_delay = float(_env_get("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY", c.highlight_delay if False else c.step_delay))
+            c.step_delay = float(_env_get("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY", c.step_delay))
+            c._step_delay_explicit = True
         if _env_has("BASED_CLEF_HIGHLIGHT_DECAY", "DECISION_HIGHLIGHT_DECAY"):
             c.highlight_decay = float(_env_get("BASED_CLEF_HIGHLIGHT_DECAY", "DECISION_HIGHLIGHT_DECAY", c.highlight_decay))
         if _env_has("BASED_CLEF_PLAN", "DECISION_PLAN"):
@@ -180,6 +243,16 @@ class Config:
             c.openai_base_url = str(_env_get("BASED_CLEF_OPENAI_BASE_URL", "OPENAI_BASE_URL", ""))
         if _env_has("BASED_CLEF_OPENAI_API_KEY", "OPENAI_API_KEY"):
             c.openai_api_key = str(_env_get("BASED_CLEF_OPENAI_API_KEY", "OPENAI_API_KEY", ""))
+        if _env_has("BASED_CLEF_USER_DATA_DIR", "DECISION_USER_DATA_DIR"):
+            c.user_data_dir = str(_env_get("BASED_CLEF_USER_DATA_DIR", "DECISION_USER_DATA_DIR", ""))
+        if _env_has("BASED_CLEF_ON_ASK", "DECISION_ON_ASK"):
+            c.on_ask = str(_env_get("BASED_CLEF_ON_ASK", "DECISION_ON_ASK", "")).strip().lower()
+        if _env_has("BASED_CLEF_LINGER", "DECISION_LINGER"):
+            c.linger_s = float(_env_get("BASED_CLEF_LINGER", "DECISION_LINGER", 4.0))
+        if _env_has("BASED_CLEF_KEEP_OPEN", "DECISION_KEEP_OPEN"):
+            c.keep_open = str(_env_get("BASED_CLEF_KEEP_OPEN", "DECISION_KEEP_OPEN", "")).lower() in ("1", "true", "yes", "on")
+        if _env_has("BASED_CLEF_HUD", "DECISION_HUD"):
+            c.hud = str(_env_get("BASED_CLEF_HUD", "DECISION_HUD", "")).lower() in ("1", "true", "yes", "on")
         return c
 
     def has_credentials(self) -> bool:
@@ -196,7 +269,6 @@ class Config:
 
 
 # ===== events =====
-
 
 MAX_LOG_BYTES = 2_000_000  # rotate jsonl at ~2 MB, keep one backup
 
@@ -225,6 +297,9 @@ class Stats:
     stream_chars: int = 0
     started: float = field(default_factory=time.time)
     state_since: float = field(default_factory=time.time)
+    run_id: str = ""
+    last_outcome: str = ""
+    last_reason: str = ""
 
     def elapsed(self) -> float:
         return time.time() - self.started
@@ -236,15 +311,13 @@ class Telemetry:
         self.stats = Stats()
         self._subs: list[Callable[[dict], None]] = []
         self._lock = threading.RLock()
-        self.log_path = log_path or (LOG_DIR / "events.jsonl")
+        self.log_path = log_path or (_resolve_log_dir() / "events.jsonl")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._stream_start = 0.0
         self._stream_tokens = 0
-        # RAM-only live viewport cache for Web Studio / HUD (never persisted to disk logs)
         self.last_frame_b64: str = ""
         self.last_snapshot: dict[str, Any] = {}
 
-    # -- subscription -----------------------------------------------------
     def subscribe(self, fn: Callable[[dict], None]) -> None:
         self._subs.append(fn)
 
@@ -252,7 +325,6 @@ class Telemetry:
         if fn in self._subs:
             self._subs.remove(fn)
 
-    # -- RAM viewport update (never written to events.jsonl) ---------------
     def update_frame(self, snap: dict[str, Any], frame_b64: str | None = None) -> None:
         with self._lock:
             self.last_snapshot = snap
@@ -273,7 +345,6 @@ class Telemetry:
             except Exception:
                 pass
 
-    # -- core emit --------------------------------------------------------
     def emit(self, kind: str, msg: str = "", **data) -> None:
         ev = {"t": round(time.time(), 3), "kind": kind, "msg": msg, **data}
         with self._lock:
@@ -283,19 +354,19 @@ class Telemetry:
         for fn in list(self._subs):
             try:
                 fn(ev)
-            except Exception:  # a broken UI must never kill the agent
+            except Exception:
                 pass
 
     def _write(self, ev: dict) -> None:
         try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             if self.log_path.exists() and self.log_path.stat().st_size > MAX_LOG_BYTES:
                 self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
-            with self.log_path.open("a") as f:
+            with self.log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(ev, default=str) + "\n")
         except OSError:
             pass
 
-    # -- state helpers ----------------------------------------------------
     def set_state(self, state: str, model: str | None = None) -> None:
         with self._lock:
             self.stats.state = state
@@ -337,7 +408,6 @@ class Telemetry:
             p_sensitive=self.stats.p_sensitive,
         )
 
-    # -- LLM streaming throughput ----------------------------------------
     def stream_begin(self) -> None:
         with self._lock:
             self._stream_start = time.time()
@@ -347,7 +417,6 @@ class Telemetry:
             self.stats.llm_calls += 1
 
     def stream_chunk(self, text: str) -> None:
-        """Each SSE chunk is ~1 token; good enough for a live throughput gauge."""
         text = str(text)
         with self._lock:
             self._stream_tokens += 1
@@ -383,7 +452,7 @@ class ClefClient:
 
     async def decide(self, state: Any, questions: dict, images_b64: list[str] | None = None) -> dict:
         model_sel = self.cfg.decision_model.rsplit("/", 1)[-1]
-        body: dict = {"model": model_sel, "state": state, "questions": questions}
+        req_body: dict = {"model": model_sel, "state": state, "questions": questions}
         if images_b64:
             cap = min(len(images_b64), 4, self.cfg.max_images)
             formatted = []
@@ -392,16 +461,48 @@ class ClefClient:
                     img = f"data:image/jpeg;base64,{img}"
                 formatted.append(img)
             if formatted:
-                body["images"] = formatted
+                req_body["images"] = formatted
         self.tel.set_state("deciding", self.cfg.decision_model)
-        t0 = time.perf_counter()
-        r = await self.http.post(self._url(), json=body, headers={"Authorization": f"Bearer {self.cfg.api_token}"})
-        ms = (time.perf_counter() - t0) * 1000
-        if r.status_code >= 400:
-            self.tel.emit("error", f"clef HTTP {r.status_code}: {r.text[:200]}")
-            r.raise_for_status()
-        body = r.json()
-        res = body.get("result", body)
+
+        backoffs = (0.5, 1.5)
+        r = None
+        ms = 0.0
+        for attempt in range(len(backoffs) + 1):
+            t0 = time.perf_counter()
+            try:
+                r = await self.http.post(
+                    self._url(),
+                    json=req_body,
+                    headers={"Authorization": f"Bearer {self.cfg.api_token}"},
+                )
+                ms = (time.perf_counter() - t0) * 1000
+            except httpx.TransportError as exc:
+                if attempt < len(backoffs):
+                    self.tel.emit("warn", f"clef transport retry {attempt + 1}: {type(exc).__name__}")
+                    await asyncio.sleep(backoffs[attempt])
+                    continue
+                raise
+
+            if r.status_code == 422:
+                self.tel.emit(
+                    "error",
+                    f"clef HTTP 422: {r.text[:200]}",
+                    status_code=422,
+                    offending_questions=json.dumps(questions, default=str)[:800],
+                )
+                r.raise_for_status()
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
+                self.tel.emit("warn", f"clef HTTP {r.status_code} retry {attempt + 1}")
+                await asyncio.sleep(backoffs[attempt])
+                continue
+            if r.status_code >= 400:
+                self.tel.emit("error", f"clef HTTP {r.status_code}: {r.text[:200]}", status_code=r.status_code)
+                r.raise_for_status()
+            break
+
+        assert r is not None
+        resp_body = r.json()
+        res = resp_body.get("result", resp_body)
         answers = res.get("answers", {})
         conf = min((a.get("confidence") for a in answers.values() if a.get("confidence") is not None), default=None)
         self.tel.clef_done(ms, conf, res.get("usage", {}).get("input_tokens", 0), answers=answers)
@@ -431,8 +532,7 @@ class LLMClient:
         self.tel.set_state("llm", model)
         self.tel.stream_begin()
         try:
-            async with self.http.stream("POST", self._url(), json=body,
-                                        headers=self._headers()) as r:
+            async with self.http.stream("POST", self._url(), json=body, headers=self._headers()) as r:
                 if r.status_code >= 400:
                     txt = (await r.aread()).decode(errors="replace")[:300]
                     self.tel.emit("error", f"llm HTTP {r.status_code}: {txt}")
@@ -463,12 +563,145 @@ class LLMClient:
         return "".join([c async for c in self.stream(model, messages, **kw)])
 
 
-# ===== deterministic offline / sandbox clients (zero API keys needed) =====
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    cleaned = re.sub(r":\s*,", ": false,", raw or "")
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.S)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            pass
+    m2 = re.search(r"\{.*\}", cleaned, re.S)
+    if m2:
+        try:
+            return json.loads(m2.group(0))
+        except json.JSONDecodeError:
+            pass
+    return {}
 
-_SENSITIVE_HINTS = (
-    "pay", "buy", "purchase", "delete", "remove", "send", "submit order",
-    "place order", "confirm", "checkout", "transfer", "unsubscribe", "cancel subscription",
-)
+
+class OpenAIDecisionClient:
+    """Honest System-1 decision client backed by an OpenAI-compatible chat/VLM endpoint (`OPENAI_BASE_URL`)."""
+
+    def __init__(self, cfg: Config, tel: Telemetry, http: httpx.AsyncClient | None = None) -> None:
+        self.cfg, self.tel = cfg, tel
+        self.http = http or _make_http_client(timeout=httpx.Timeout(60, connect=8))
+
+    def _url(self) -> str:
+        return f"{self.cfg.openai_base_url.rstrip('/')}/chat/completions"
+
+    def _headers(self) -> dict[str, str]:
+        tok = self.cfg.openai_api_key or self.cfg.api_token
+        return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+    def _model_name(self) -> str:
+        # If decision_model was left at Cloudflare's default @cf/cloudflare/clef*, use escalation_model unless also @cf/
+        dm = self.cfg.decision_model
+        if dm.startswith("@cf/cloudflare/clef"):
+            if not self.cfg.escalation_model.startswith("@cf/"):
+                return self.cfg.escalation_model
+        return dm
+
+    async def decide(self, state: Any, questions: dict, images_b64: list[str] | None = None) -> dict:
+        model = self._model_name()
+        self.tel.set_state("deciding", f"openai:{model}")
+        t0 = time.perf_counter()
+
+        # Generic 1-shot `bclef ask` support
+        if not isinstance(state, dict) or "elements" not in state:
+            prompt = (
+                f"State:\n{json.dumps(state, default=str)[:3000]}\n\n"
+                f"Questions:\n{json.dumps(questions, default=str)[:2000]}\n\n"
+                "Reply ONLY valid JSON mapping each question key to either "
+                '{"choice": "<option_key>", "confidence": 0.0-1.0} (for choice) or '
+                '{"noul": 0.0-1.0, "confidence": 0.0-1.0} (for noul/yes-no).'
+            )
+            r = await self.http.post(
+                self._url(),
+                json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.0, "max_tokens": 256},
+                headers=self._headers(),
+            )
+            ms = (time.perf_counter() - t0) * 1000
+            r.raise_for_status()
+            content = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
+            parsed = _parse_json_object(content)
+            answers: dict[str, Any] = {}
+            for qk, qv in questions.items():
+                ans = parsed.get(qk) if isinstance(parsed.get(qk), dict) else {}
+                if qv.get("type") == "choice":
+                    opts = list((qv.get("criteria") or {"0": "none"}).keys())
+                    ch = str(ans.get("choice", opts[0]))
+                    if ch not in opts:
+                        ch = opts[0]
+                    answers[qk] = {"choice": ch, "confidence": float(ans.get("confidence", 0.8))}
+                else:
+                    answers[qk] = {"noul": float(ans.get("noul", 0.5)), "confidence": float(ans.get("confidence", 0.8))}
+            self.tel.clef_done(ms, 0.8, len(prompt) // 4, answers=answers)
+            return {"answers": answers}
+
+        prompt_text = (
+            "You are System-1 UI decision model Based Clef.\n"
+            f"State JSON:\n{json.dumps(state, default=str)[:5000]}\n\n"
+            f"Questions:\n{json.dumps(questions, default=str)[:2500]}\n\n"
+            "Return ONLY a strict JSON object with keys:\n"
+            '{"done_p": <0.0..1.0>, "target": "<element id string or 0>", "target_conf": <0.0..1.0>, '
+            '"action": "click|fill|press|scroll|wait", "action_conf": <0.0..1.0>, "sensitive_p": <0.0..1.0>}'
+        )
+        content_payload: Any = prompt_text
+        if images_b64 and self.cfg.vision:
+            img = images_b64[0]
+            if not img.startswith("data:"):
+                img = f"data:image/jpeg;base64,{img}"
+            content_payload = [
+                {"type": "text", "text": prompt_text},
+                {"type": "image_url", "image_url": {"url": img}},
+            ]
+
+        r = await self.http.post(
+            self._url(),
+            json={"model": model, "messages": [{"role": "user", "content": content_payload}], "temperature": 0.0, "max_tokens": 220},
+            headers=self._headers(),
+        )
+        if r.status_code == 400 and isinstance(content_payload, list):
+            # Retry text-only if local OpenAI-compatible model does not accept image_url blocks
+            r = await self.http.post(
+                self._url(),
+                json={"model": model, "messages": [{"role": "user", "content": prompt_text}], "temperature": 0.0, "max_tokens": 220},
+                headers=self._headers(),
+            )
+        ms = (time.perf_counter() - t0) * 1000
+        if r.status_code >= 400:
+            self.tel.emit("error", f"openai-s1 HTTP {r.status_code}: {r.text[:200]}")
+            r.raise_for_status()
+        body = r.json()
+        raw_msg = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "{}"
+        j = _parse_json_object(raw_msg)
+
+        valid_targets = set(((questions.get("target") or {}).get("criteria") or {"0": "none"}).keys())
+        tgt = str(j.get("target", "0"))
+        if tgt not in valid_targets:
+            tgt = "0"
+        act = str(j.get("action", "wait"))
+        if act not in ("click", "fill", "press", "scroll", "wait"):
+            act = "wait"
+        t_conf = max(0.0, min(1.0, float(j.get("target_conf", 0.75))))
+        a_conf = max(0.0, min(1.0, float(j.get("action_conf", 0.75))))
+        done_p = max(0.0, min(1.0, float(j.get("done_p", 0.0))))
+        sens_p = max(0.0, min(1.0, float(j.get("sensitive_p", 0.0))))
+
+        answers = {
+            "done": {"noul": done_p, "confidence": 0.9},
+            "target": {"choice": tgt, "confidence": t_conf},
+            "action": {"choice": act, "confidence": a_conf},
+            "sensitive": {"noul": sens_p, "confidence": 0.9},
+        }
+        in_tok = int((body.get("usage") or {}).get("prompt_tokens") or (len(prompt_text) // 4))
+        conf = min(t_conf, a_conf)
+        self.tel.clef_done(ms, conf, in_tok, answers=answers)
+        return {"answers": answers, "usage": {"input_tokens": in_tok}}
+
+
+# ===== deterministic offline / sandbox clients (zero API keys needed) =====
 
 
 class _NoopHttp:
@@ -477,7 +710,7 @@ class _NoopHttp:
 
 
 class HeuristicClefClient:
-    """Deterministic System 1 simulator for `--offline` demos, CI verification, and sandbox previews."""
+    """Deterministic System 1 simulator ONLY for explicit `--offline` demos, CI verification, and sandbox previews."""
 
     def __init__(self, cfg: Config, tel: Telemetry) -> None:
         self.cfg, self.tel = cfg, tel
@@ -487,7 +720,6 @@ class HeuristicClefClient:
         self.tel.set_state("deciding", "offline/clef-heuristic")
         t0 = time.perf_counter()
 
-        # Handle generic one-shot `da ask` questions as well as full browser states
         if not isinstance(state, dict) or "elements" not in state:
             answers: dict[str, Any] = {}
             for qk, qv in questions.items():
@@ -508,15 +740,23 @@ class HeuristicClefClient:
         hint_text = str(state.get("hint") or "").lower()
         directive = f"{notes_text} {stage_text} {hint_text} {task_text}"
 
-        # 1. Check completion signals on page (or all planned stages verified)
         done_p = 0.04
-        if any(phrase in page_text for phrase in ("you are now logged in", "welcome back!", "key generated:", "task complete")):
+        if any(
+            phrase in page_text
+            for phrase in (
+                "you are now logged in",
+                "welcome back!",
+                "key generated:",
+                "task complete",
+                "report generated:",
+                "confirmation #",
+            )
+        ):
             if "log out" not in directive:
                 done_p = 0.96
         elif "all " in stage_text and "planned stages completed" in stage_text:
             done_p = 0.94
 
-        # 2. Check explicit `#id` directive in user notes or hint
         explicit_id = None
         m_id = re.search(r"#(\d+)\b", f"{notes_text} {hint_text}")
         if m_id:
@@ -535,10 +775,11 @@ class HeuristicClefClient:
             )
             chosen_action = "fill" if is_textbox else "click"
         else:
-            # Score fillable inputs/selects and clickable buttons against active stage & task intent
             best_inp = None
             best_inp_score = -1
             for e in els:
+                if e.get("disabled"):
+                    continue
                 tag = e.get("tag")
                 etype = e.get("type")
                 if tag == "select":
@@ -564,9 +805,12 @@ class HeuristicClefClient:
 
             clickables = [
                 e for e in els
-                if e.get("tag") in ("button", "a")
-                or e.get("role") in ("button", "link", "tab")
-                or e.get("type") in ("submit", "button")
+                if not e.get("disabled")
+                and (
+                    e.get("tag") in ("button", "a")
+                    or e.get("role") in ("button", "link", "tab")
+                    or e.get("type") in ("submit", "button")
+                )
             ]
             best_btn = None
             best_btn_score = -1
@@ -597,8 +841,8 @@ class HeuristicClefClient:
                 chosen_action = "click"
 
         target_choice = str(chosen_el["id"]) if chosen_el else "0"
-        el_name_low = (chosen_el.get("name", "") if chosen_el else "").lower()
-        sens_p = 0.92 if (chosen_action == "click" and any(w in el_name_low for w in _SENSITIVE_HINTS)) else 0.03
+        el_name = chosen_el.get("name", "") if chosen_el else ""
+        sens_p = 0.92 if (chosen_action == "click" and is_sensitive_label(el_name)) else 0.03
         conf = 0.94 if (chosen_el or done_p >= 0.85) else 0.76
 
         answers = {
@@ -625,5 +869,4 @@ class HeuristicLLMClient:
 
     async def complete(self, model: str, messages: list[dict], **kw) -> str:
         self.tel.set_state("llm", "offline/heuristic-planner")
-        # Return empty JSON so IntentCompiler uses its deterministic DOM-grounded stages cleanly
         return "{}"

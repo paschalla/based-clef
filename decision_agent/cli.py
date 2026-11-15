@@ -11,7 +11,7 @@ import shutil
 import sys
 import webbrowser
 
-from .core import APP_NAME, Config, ProfileLockedError if False else Exception, _resolve_env_path, _resolve_log_dir  # noqa: F401
+from .core import APP_NAME, Config, _resolve_env_path, _resolve_log_dir
 from .intent import Playbook, compile_intent_fast
 
 DEMO = Path(__file__).parent / "demo" / "login.html"

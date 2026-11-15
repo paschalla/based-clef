@@ -1,27 +1,34 @@
-"""The decision loop: Intent -> Playbook -> Clef System 1 -> LLM rewrite -> Escalation, with HITL safety.
-
-Human-in-the-loop controls live here too:
-  * hold(on)      silent freeze: cancels in-flight model calls, discards the pending action,
-                  and on release re-observes from scratch (no log noise, no acknowledgement).
-  * add_note()    separate channel: a hint included in every Clef state / LLM prompt
-                  (persistent) or only the next decision (one-shot).
-  * ask callback  approval before sensitive/irreversible actions, blueprint preview confirmation,
-                  values the agent lacks (masked for passwords), and help when the ladder is stuck.
-"""
+"""The decision loop: Intent -> Playbook -> Clef System 1 -> LLM rewrite -> Escalation, with HITL safety."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import time
-from pathlib import Path
 from typing import Any, Awaitable, Callable
+import uuid
+
+import httpx
 
 from .browser import BrowserDriver
-from .core import APP_NAME, LOG_DIR, MAX_LOG_BYTES, ClefClient, Config, LLMClient, Telemetry
+from .core import (
+    APP_NAME,
+    LOG_DIR,
+    MAX_LOG_BYTES,
+    ClefClient,
+    Config,
+    HeuristicLLMClient,
+    LLMClient,
+    OpenAIDecisionClient,
+    Telemetry,
+    _resolve_log_dir,
+    is_sensitive_label,
+)
 from .intent import Playbook, Stage, compile_intent_fast, extract_url_from_intent
+from .readiness import NavigationError
 
 ACTIONS = {
     "click": "Click an element",
@@ -30,14 +37,23 @@ ACTIONS = {
     "scroll": "Scroll down for more",
     "wait": "Wait; page still loading",
 }
-SENSITIVE_WORDS = (
-    "pay", "buy", "purchase", "delete", "remove", "send", "submit order", "place order", "confirm",
-    "checkout", "transfer", "unsubscribe", "cancel subscription",
-)
 OAUTH_WORDS = (
-    "sign in with google", "continue with google", "sign in with github", "continue with github",
-    "authorize", "oauth", "two-factor", "verification code", "authenticator", "passkey", "captcha",
+    "sign in with google",
+    "continue with google",
+    "sign in with github",
+    "continue with github",
+    "authorize",
+    "oauth",
+    "two-factor",
+    "verification code",
+    "authenticator",
+    "passkey",
+    "captcha",
     "verify you are human",
+)
+_VERIFY_QUOTE_RE = re.compile(
+    r"\b(?:verify|confirm|check|ensure|expect|see|shows?|display(?:s|ed)?)\b[^.;\n]*?['\"]([^'\"]{2,120})['\"]",
+    re.I,
 )
 
 
@@ -73,7 +89,6 @@ def _voice_prompt(text: str) -> None:
 AskFn = Callable[[str, str, bool, str | None], Awaitable[dict]]
 
 
-# -- secrets: RAM during the run, persisted to secrets.env only on task success ----------
 def load_secrets(path: Path | None = None) -> dict[str, str]:
     target = path if path is not None else SECRETS_PATH
     if not target.exists():
@@ -106,7 +121,13 @@ def redact_secret(name: str, path: Path | None = None) -> None:
         f.write("".join(f"{k}={v}\n" for k, v in kept.items()))
 
 
-def _compact(snap: dict, hint: str = "", notes: str = "", current_stage: str = "") -> dict:
+def _compact(
+    snap: dict,
+    hint: str = "",
+    notes: str = "",
+    current_stage: str = "",
+    history: list[dict[str, Any]] | None = None,
+) -> dict:
     els = [
         {k: v for k, v in e.items() if k != "bbox" and (v not in (None, "", False) or k in ("empty",))}
         for e in snap["elements"]
@@ -118,6 +139,8 @@ def _compact(snap: dict, hint: str = "", notes: str = "", current_stage: str = "
         "page_text": snap["text"],
         "elements": els,
     }
+    if history:
+        st["history"] = list(history[-6:])
     if current_stage:
         st["current_stage"] = current_stage
     if hint:
@@ -137,7 +160,10 @@ def _questions(task: str, snap: dict, stage_context: str = "") -> dict:
         criteria["-1"] = "wait / page loading"
     stage_suffix = f" Active stage: {stage_context}." if stage_context else ""
     return {
-        "done": {"type": "noul", "instructions": f"Has this task been fully completed? Task: {task}"},
+        "done": {
+            "type": "noul",
+            "instructions": f"Given the history and current page, is the task fully completed? Task: {task}",
+        },
         "target": {
             "type": "choice",
             "criteria": criteria,  # Clef needs >=2 options
@@ -202,26 +228,61 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_") or "value"
 
 
+def _is_transient_step_error(exc: BaseException) -> bool:
+    if isinstance(exc, NavigationError):
+        return False
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (429, 500, 502, 503, 504)
+    if isinstance(exc, httpx.TransportError):
+        return True
+    msg = str(exc)
+    return (
+        "Execution context was destroyed" in msg
+        or "TargetClosed" in type(exc).__name__
+        or "target closed" in msg.lower()
+        or "Page crashed" in msg
+        or "Cannot find context" in msg
+    )
+
+
 class Agent:
-    def __init__(self, cfg: Config, tel: Telemetry, clef: ClefClient, llm: LLMClient, browser: BrowserDriver) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        tel: Telemetry,
+        clef: ClefClient | OpenAIDecisionClient | Any,
+        llm: LLMClient | HeuristicLLMClient | Any,
+        browser: BrowserDriver | Any,
+    ) -> None:
         self.cfg, self.tel, self.clef, self.llm, self.br = cfg, tel, clef, llm, browser
         self.stop_flag = False
-        self.train_log = LOG_DIR / "training.jsonl"
-        self.ask: AskFn | None = None           # set by the UI; None = deny/skip automatically
+        self.train_log = _resolve_log_dir() / "training.jsonl"
+        self.ask: AskFn | None = None
         self.held = False
         self._gate_ev = asyncio.Event()
         self._gate_ev.set()
         self._step_task: asyncio.Task | None = None
         self.notes: list[tuple[str, bool]] = []  # (text, remember)
         self.data: dict[str, str] = {}
-        self.new_secrets: dict[str, str] = {}    # typed this run; saved only on success
+        self.new_secrets: dict[str, str] = {}
         self.on_saved: Callable[[list[str]], None] | None = None
         self.last_action: str | None = None
         self.last_target: str | None = None
         self.last_effect: bool | None = None
         self.playbook: Playbook | None = None
+        self.run_id: str = ""
+        self.history: list[dict[str, Any]] = []
+        self.step_trace: list[dict[str, Any]] = []
+        self.last_outcome: str = ""
+        self.last_reason: str = ""
+        self.last_verification: dict[str, Any] = {"passes": 0, "evidence": ""}
+        self.awaiting_input: bool = False
+        self.pending_ask: dict[str, Any] | None = None
+        self._answer_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._executed_sensitive_sigs: set[tuple[str, str, str]] = set()
+        self._executed_submit_sigs: set[tuple[str, str]] = set()
+        self._noninteractive_stuck_escalated: bool = False
 
-    # -- controls (call on the agent's event loop) ------------------------------------
     def stop(self) -> None:
         self.stop_flag = True
         self.hold(False)
@@ -238,9 +299,34 @@ class Agent:
         else:
             self._gate_ev.set()
 
+    def submit_answer(self, answer: str | bool, save: bool = False) -> dict[str, Any]:
+        """Deliver an out-of-band answer (from MCP `answer_agent`, IPC, or Studio) to a waiting `_ask`."""
+        if isinstance(answer, bool):
+            payload = {"ok": answer, "value": None, "save": save}
+        else:
+            txt = str(answer).strip()
+            low = txt.lower()
+            kind = (self.pending_ask or {}).get("kind", "")
+            if kind in ("approve", "preview"):
+                if low in ("n", "no", "deny", "stop", "cancel", "false", "0"):
+                    payload = {"ok": False, "value": None, "save": False}
+                elif low in ("y", "yes", "ok", "allow", "proceed", "true", "1", ""):
+                    payload = {"ok": True, "value": None, "save": False}
+                else:
+                    payload = {"ok": True, "value": txt, "save": False}
+            else:
+                if low in ("deny", "cancel", "stop"):
+                    payload = {"ok": False, "value": None, "save": False}
+                else:
+                    payload = {"ok": bool(txt), "value": txt or None, "save": save}
+        self._answer_queue.put_nowait(payload)
+        return payload
+
     def add_note(self, text: str, remember: bool = True) -> None:
         self.notes.append((text, remember))
         self.tel.emit("note", ("remembered: " if remember else "next step: ") + text)
+        if self.awaiting_input and (self.pending_ask or {}).get("kind") in ("stuck", "preview"):
+            self._answer_queue.put_nowait({"ok": True, "value": text, "save": False})
 
     def _notes_text(self) -> str:
         return " | ".join(t for t, _ in self.notes)
@@ -259,17 +345,80 @@ class Agent:
     async def _ask(self, kind: str, prompt: str, secret: bool = False, name: str | None = None) -> dict:
         if self.cfg.voice_prompt:
             _voice_prompt(f"Based Clef needs input: {prompt}")
-        if not self.ask:
-            return {"ok": False, "value": None, "save": False}
-        prev = self.tel.stats.state
-        self.tel.stats.state = "waiting"
-        self.tel.emit("ask", f"{kind}: {prompt}", ask_kind=kind, prompt=prompt, secret=secret, name=name)
-        try:
-            return await self.ask(kind, prompt, secret, name)
-        finally:
-            self.tel.stats.state = prev
 
-    # -- main loop --------------------------------------------------------------------
+        # 1. Explicit interactive UI callback attached (TTY CLI, Tk GUI, Studio, or unit test mock)
+        if self.ask is not None:
+            prev = self.tel.stats.state
+            self.tel.stats.state = "waiting"
+            self.tel.emit(
+                "ask",
+                f"{kind}: {prompt}",
+                ask_kind=kind,
+                prompt=prompt,
+                awaiting_input=False,
+                secret=secret,
+                name=name,
+            )
+            try:
+                return await self.ask(kind, prompt, secret, name)
+            finally:
+                self.tel.stats.state = prev
+
+        # 2. Non-interactive execution (MCP, daemon, or subprocess with closed stdin)
+        policy = self.cfg.effective_on_ask()
+        if policy == "deny":
+            # In headless non-interactive mode, sensitive/OAuth/value gates immediately enter awaiting_input
+            # without blocking for 120s and NEVER execute the gated action.
+            needs_human = kind in ("approve", "value")
+            self.awaiting_input = needs_human
+            self.pending_ask = {"kind": kind, "prompt": prompt, "secret": secret, "name": name} if needs_human else None
+            self.tel.emit(
+                "ask",
+                f"{kind}: {prompt}",
+                ask_kind=kind,
+                prompt=prompt,
+                awaiting_input=needs_human,
+                secret=secret,
+                name=name,
+            )
+            return {
+                "ok": False,
+                "value": None,
+                "save": False,
+                "awaiting_input": needs_human,
+            }
+
+        # policy in ("wait", "hint"): hold browser open and poll answer queue up to ask_timeout
+        prev = self.tel.stats.state
+        self.awaiting_input = True
+        self.pending_ask = {"kind": kind, "prompt": prompt, "secret": secret, "name": name}
+        self.tel.set_state("hold")
+        self.tel.emit(
+            "ask",
+            f"{kind}: {prompt}",
+            ask_kind=kind,
+            prompt=prompt,
+            awaiting_input=True,
+            secret=secret,
+            name=name,
+        )
+        try:
+            ans = await asyncio.wait_for(self._answer_queue.get(), timeout=max(0.05, self.cfg.ask_timeout))
+            self.awaiting_input = False
+            self.pending_ask = None
+            return ans
+        except asyncio.TimeoutError:
+            return {"ok": False, "value": None, "save": False, "awaiting_input": True}
+        finally:
+            if not self.awaiting_input:
+                self.tel.stats.state = prev
+
+    async def _hud_delay(self, el: dict | None) -> None:
+        if el is None or not el.get("bbox"):
+            return
+        if self.cfg.hud:
+            await asyncio.sleep(max(0.38, float(self.cfg.highlight_delay or 0.0)))
+
     async def run(
         self,
         task: str,
@@ -282,79 +431,317 @@ class Agent:
         effective_task = task or (playbook.goal if playbook else "")
         self.data = {**load_secrets(), **(playbook.extracted_data if playbook else {}), **(data or {})}
         self.new_secrets.clear()
+        self.history.clear()
+        self.step_trace.clear()
+        self._executed_sensitive_sigs.clear()
+        self._executed_submit_sigs.clear()
+        self._noninteractive_stuck_escalated = False
+        self.awaiting_input = False
+        self.pending_ask = None
+        while not self._answer_queue.empty():
+            try:
+                self._answer_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        run_id = uuid.uuid4().hex[:12]
+        self.run_id = run_id
+        if hasattr(self.br, "run_id"):
+            try:
+                self.br.run_id = run_id
+            except Exception:
+                pass
+
         s = self.tel.stats
-        s.task, s.step, s.started = effective_task, 0, time.time()
-        self.tel.emit("task", effective_task)
+        s.task, s.step, s.started, s.run_id = effective_task, 0, time.time(), run_id
+        self.last_outcome = ""
+        self.last_reason = ""
+        self.last_verification = {"passes": 0, "evidence": ""}
+        self.tel.emit("task", effective_task, run_id=run_id, phase="start")
 
-        # Auto-extract URL from natural intent or provided Playbook if `--url` wasn't passed
-        start_url = url or (playbook.start_url if playbook else None) or extract_url_from_intent(effective_task)
-        if start_url and hasattr(self.br, "goto"):
-            await self.br.goto(start_url)
+        step = 0
+        noeffect = 0
+        outcome = "failed"
+        reason = "unterminated"
+        end_msg = "failed: unterminated"
 
-        await self._plan(effective_task, start_url=start_url)
+        try:
+            start_url = url or (playbook.start_url if playbook else None) or extract_url_from_intent(effective_task)
+            if start_url and hasattr(self.br, "goto"):
+                await self.br.goto(start_url)
 
-        # Blueprint Preview gate (`--mode preview` / `--preview`): let human inspect/edit before step 1
-        if self.cfg.mode == "preview" and self.playbook:
-            summary = " -> ".join(f"[{st.id}] {st.intent}" for st in self.playbook.stages[:6])
-            r = await self._ask("preview", f"Blueprint ready ({len(self.playbook.stages)} stages): {summary}. Execute?")
-            if not r["ok"]:
-                self.tel.set_state("idle")
-                self.tel.emit("task", "stopped: blueprint preview cancelled")
-                return False
-            if r.get("value"):
-                self.add_note(str(r["value"]), remember=True)
+            await self._plan(effective_task, start_url=start_url)
 
-        step = noeffect = 0
-        while step < self.cfg.max_steps:
-            await self._gate_ev.wait()
-            if self.stop_flag:
-                self.tel.set_state("idle")
-                self.tel.emit("task", "stopped")
-                return False
-            self._step_task = asyncio.ensure_future(self._step(effective_task, step + 1))
-            await asyncio.wait({self._step_task})
-            if self._step_task.cancelled():
-                continue                      # held: re-observe and redo this step, attempt counter reset
-            result = self._step_task.result()
-            step += 1
-            if result == "done":
-                if self.playbook:
-                    self.playbook.mark_all_done()
-                    self._sync_playbook_stats()
-                    self.tel.emit(
-                        "stage",
-                        f"all {len(self.playbook.stages)} stages complete",
-                        stages=[st.to_dict() for st in self.playbook.stages],
-                    )
-                    out_pb = save_playbook_path or self.cfg.save_playbook
-                    if out_pb:
-                        saved_p = self.playbook.save(out_pb)
-                        self.tel.emit("playbook", f"saved verified playbook to {saved_p}", path=str(saved_p))
-                self.tel.set_state("done")
-                self.tel.emit("task", f"complete in {step} steps, {s.elapsed():.1f}s")
-                self._persist_secrets()
-                return True
-            if result == "denied":
-                self.tel.emit("task", "stopped: action denied")
-                self.tel.set_state("idle")
-                return False
-            noeffect = noeffect + 1 if result == "noeffect" else 0
-            if noeffect >= 2:
-                r = await self._ask("stuck", "No progress after two tries. Type a hint to retry, or Deny to stop.")
+            if self.cfg.mode == "preview" and self.playbook:
+                summary = " -> ".join(f"[{st.id}] {st.intent}" for st in self.playbook.stages[:6])
+                r = await self._ask("preview", f"Blueprint ready ({len(self.playbook.stages)} stages): {summary}. Execute?")
                 if not r["ok"]:
-                    self.tel.set_state("idle")
-                    self.tel.emit("task", "stopped: stuck")
+                    outcome = "stopped"
+                    reason = "awaiting_input" if r.get("awaiting_input") else "preview_cancelled"
+                    end_msg = f"stopped: {reason}"
+                    self.tel.set_state("hold" if reason == "awaiting_input" else "idle")
                     return False
                 if r.get("value"):
-                    self.add_note(r["value"], remember=True)
-                noeffect = 0
-        self.tel.set_state("error")
-        self.tel.emit("error", f"step budget {self.cfg.max_steps} exhausted")
-        return False
+                    self.add_note(str(r["value"]), remember=True)
+
+            while step < self.cfg.max_steps:
+                await self._gate_ev.wait()
+                if self.stop_flag:
+                    outcome = "stopped"
+                    reason = "user_stopped"
+                    end_msg = "stopped"
+                    self.tel.set_state("idle")
+                    return False
+
+                self._step_task = asyncio.ensure_future(self._step_with_retry(effective_task, step + 1))
+                await asyncio.wait({self._step_task})
+                if self._step_task.cancelled():
+                    continue
+                result = self._step_task.result()
+                step += 1
+
+                if result == "done":
+                    verified, evidence, passes = await self._verify_done(effective_task)
+                    if not verified:
+                        noeffect += 1
+                        continue
+                    self.last_verification = {"passes": passes, "evidence": evidence}
+                    if self.playbook:
+                        self.playbook.mark_all_done()
+                        self._sync_playbook_stats()
+                        self.tel.emit(
+                            "stage",
+                            f"all {len(self.playbook.stages)} stages complete",
+                            stages=[st.to_dict() for st in self.playbook.stages],
+                        )
+                        out_pb = save_playbook_path or self.cfg.save_playbook
+                        if out_pb:
+                            saved_p = self.playbook.save(out_pb)
+                            self.tel.emit("playbook", f"saved verified playbook to {saved_p}", path=str(saved_p))
+                    outcome = "complete"
+                    reason = "verified"
+                    end_msg = f"complete in {step} steps, {s.elapsed():.1f}s"
+                    self.tel.set_state("done")
+                    self._persist_secrets()
+                    return True
+
+                if result == "awaiting_input":
+                    outcome = "stopped"
+                    reason = "awaiting_input"
+                    end_msg = "stopped: awaiting_input"
+                    self.tel.set_state("hold")
+                    return False
+
+                if result == "denied":
+                    outcome = "stopped"
+                    reason = "denied"
+                    end_msg = "stopped: action denied"
+                    self.tel.set_state("idle")
+                    return False
+
+                noeffect = noeffect + 1 if result == "noeffect" else 0
+                if noeffect >= 2:
+                    if self.ask is None and not self._noninteractive_stuck_escalated and not self.cfg.offline:
+                        self._noninteractive_stuck_escalated = True
+                        try:
+                            snap_now = await self.br.snapshot()
+                            rec_hint = await self._stuck_escalate_hint(effective_task, snap_now)
+                            if rec_hint:
+                                self.add_note(rec_hint, remember=False)
+                                noeffect = 0
+                                continue
+                        except Exception:
+                            pass
+                    r = await self._ask("stuck", "No progress after two tries. Type a hint to retry, or Deny to stop.")
+                    if not r["ok"]:
+                        outcome = "stopped"
+                        reason = "awaiting_input" if r.get("awaiting_input") else "stuck"
+                        end_msg = f"stopped: {reason}"
+                        self.tel.set_state("hold" if reason == "awaiting_input" else "idle")
+                        return False
+                    if r.get("value"):
+                        self.add_note(str(r["value"]), remember=True)
+                    noeffect = 0
+
+            outcome = "failed"
+            reason = "step_budget"
+            end_msg = f"failed: step budget {self.cfg.max_steps} exhausted"
+            self.tel.set_state("error")
+            self.tel.emit("error", f"step budget {self.cfg.max_steps} exhausted")
+            return False
+
+        except NavigationError as exc:
+            outcome = "failed"
+            reason = "navigation"
+            end_msg = f"failed:navigation ({exc.code} after {exc.attempts} attempts)"
+            self.tel.set_state("error")
+            self.tel.emit(
+                "error",
+                str(exc),
+                reason="navigation",
+                url=exc.url,
+                code=exc.code,
+                attempts=exc.attempts,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001
+            outcome = "failed"
+            reason = f"error:{type(exc).__name__}"
+            end_msg = f"failed:{type(exc).__name__}: {str(exc)[:140]}"
+            self.tel.set_state("error")
+            self.tel.emit("error", f"{type(exc).__name__}: {str(exc)[:200]}")
+            return False
+        finally:
+            self.last_outcome = outcome
+            self.last_reason = reason
+            s.last_outcome = outcome
+            s.last_reason = reason
+            self.tel.emit(
+                "task",
+                end_msg,
+                run_id=run_id,
+                phase="end",
+                outcome=outcome,
+                reason=reason,
+                steps=step,
+                elapsed_s=round(s.elapsed(), 2),
+            )
+
+    async def _step_with_retry(self, task: str, step: int) -> str:
+        backoffs = (0.4, 1.2)
+        for attempt in range(len(backoffs) + 1):
+            try:
+                return await self._step(task, step)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt < len(backoffs) and _is_transient_step_error(exc):
+                    self.tel.emit(
+                        "warn",
+                        f"transient step #{step} error (retry {attempt + 1}/{len(backoffs)}): {type(exc).__name__}",
+                    )
+                    await asyncio.sleep(backoffs[attempt])
+                    if hasattr(self.br, "settle") and asyncio.iscoroutinefunction(self.br.settle):
+                        try:
+                            await self.br.settle()
+                        except Exception:
+                            pass
+                    continue
+                raise
+        raise RuntimeError("Unreachable step retry loop")
+
+    def _required_verify_literals(self, task: str) -> list[str]:
+        literals: list[str] = []
+        if self.playbook:
+            for st in self.playbook.stages:
+                if st.kind == "verify" and st.target_hint.strip():
+                    literals.append(st.target_hint.strip())
+        for m in _VERIFY_QUOTE_RE.finditer(task or ""):
+            lit = m.group(1).strip()
+            if lit and lit not in literals:
+                literals.append(lit)
+        return literals
+
+    async def _verify_done(self, task: str) -> tuple[bool, str, int]:
+        """Post-condition gate before accepting `done` (P1-2)."""
+        if hasattr(self.br, "wait_ready") and asyncio.iscoroutinefunction(self.br.wait_ready):
+            try:
+                await self.br.wait_ready(timeout_ms=5000, quiet_ms=300, allow_empty=True)
+            except Exception:
+                pass
+
+        snap2 = await self.br.snapshot()
+        img2 = None
+        if self.cfg.vision and hasattr(self.br, "screenshot_b64") and asyncio.iscoroutinefunction(self.br.screenshot_b64):
+            try:
+                img2 = await self.br.screenshot_b64(self.cfg.image_quality)
+            except Exception:
+                img2 = None
+        self.tel.update_frame(snap2, img2)
+
+        full_text = str(snap2.get("full_text") or snap2.get("text") or "")
+        low_full = full_text.lower()
+
+        # 1. Check explicit verify-stage / quoted-verification predicates against 4000-char page text
+        req_literals = self._required_verify_literals(task)
+        for lit in req_literals:
+            if lit.lower() not in low_full:
+                msg = f"missing expected text '{lit}' on {snap2.get('url', '')}"
+                self.tel.emit("verify", msg, passes=0, evidence=msg)
+                self.add_note(f"Task is NOT complete yet: expected '{lit}' is not visible on the page.", remember=False)
+                return False, msg, 0
+
+        # 2. Second `done` confirmation pass
+        stage_ctx = self.playbook.prompt_context() if self.playbook else ""
+        res2 = await self.clef.decide(
+            _compact(snap2, "", self._notes_text(), current_stage=stage_ctx, history=self.history),
+            _questions(task, snap2, stage_context=stage_ctx),
+            images_b64=[img2] if img2 else None,
+        )
+        _conf2, done2, _d2 = _gate(res2)
+        if not done2:
+            msg = f"second done pass returned done_p={_d2.get('done_p', 0.0):.2f} (<0.85)"
+            self.tel.emit("verify", msg, passes=1, evidence=msg)
+            return False, msg, 1
+
+        # 3. Pending action stages check: if real LLM is active and action stages remain pending, confirm once
+        if self.playbook and not self.cfg.offline and isinstance(self.llm, LLMClient):
+            pending_actions = [
+                st for st in self.playbook.stages
+                if st.status in ("pending", "active") and st.kind in ("fill", "click", "press", "scroll", "navigate")
+            ]
+            if pending_actions:
+                prompt = (
+                    f"Task: {task}\n"
+                    f"Action history: {json.dumps(self.history[-6:])}\n"
+                    f"Pending planned stages: {[st.intent for st in pending_actions]}\n"
+                    f"Current URL: {snap2.get('url', '')}\n"
+                    f"Current Title: {snap2.get('title', '')}\n"
+                    f"Page Text (<=4000 chars): {full_text[:4000]}\n\n"
+                    "Has the user's task genuinely been completed on the current page? "
+                    'Reply ONLY JSON: {"done": true|false, "evidence": "short quote or reason"}'
+                )
+                try:
+                    raw = await self.llm.complete(self.cfg.escalation_model, [{"role": "user", "content": prompt}], max_tokens=150)
+                    verdict = _json_from(raw)
+                    if verdict and verdict.get("done") is False:
+                        ev = str(verdict.get("evidence") or "escalation LLM rejected premature done")
+                        self.tel.emit("verify", ev, passes=1, evidence=ev)
+                        self.add_note(f"Continue remaining step: {pending_actions[0].intent}", remember=False)
+                        return False, ev, 1
+                    if verdict.get("evidence"):
+                        ev_ok = str(verdict["evidence"])[:300]
+                        self.tel.emit("verify", ev_ok, passes=2, evidence=ev_ok)
+                        return True, ev_ok, 2
+                except Exception:
+                    pass
+
+        matched_snip = ""
+        if req_literals:
+            matched_snip = f"verified '{req_literals[0]}' in page; "
+        excerpt = full_text[:240]
+        evidence = f"{matched_snip}{snap2.get('title', '')} @ {snap2.get('url', '')}: {excerpt}".strip()
+        self.tel.emit("verify", evidence[:300], passes=2, evidence=evidence[:500])
+        return True, evidence[:500], 2
+
+    async def _stuck_escalate_hint(self, task: str, snap: dict) -> str:
+        els = "\n".join(f'{e["id"]}: {e["role"]} "{e["name"]}" disabled={e.get("disabled")}' for e in snap.get("elements", [])[:40])
+        prompt = (
+            f"Task: {task}\nHistory: {json.dumps(self.history[-6:])}\n"
+            f"Page: {snap.get('title', '')} ({snap.get('url', '')})\n"
+            f"Text: {(snap.get('text') or '')[:600]}\nElements:\n{els}\n"
+            "The last two actions made no progress. In 1 concise sentence, give a concrete alternative element #id or action."
+        )
+        return (await self.llm.complete(self.cfg.escalation_model, [{"role": "user", "content": prompt}], max_tokens=120)).strip()
 
     async def _plan(self, task: str, start_url: str | None = None) -> Playbook:
         """Compile intent + initial screen state into an explicit, live-tracked `Playbook`."""
         self.tel.set_state("planning")
+        if hasattr(self.br, "wait_ready") and asyncio.iscoroutinefunction(self.br.wait_ready):
+            try:
+                await self.br.wait_ready(timeout_ms=10000, quiet_ms=350, min_interactive=1, allow_empty=False)
+            except Exception:
+                pass
         snap = await self.br.snapshot()
         self.tel.update_frame(snap)
         self.tel.emit(
@@ -366,9 +753,9 @@ class Agent:
             elements=len(snap["elements"]),
         )
 
+        had_explicit_playbook = self.playbook is not None
         if self.playbook is None:
             pb = compile_intent_fast(task, url=start_url, data=self.data, snap=snap, driver=self.cfg.driver)
-            # Merge non-secret inline parameters (e.g. search query, inline email) without overriding explicit -d data
             for k, v in pb.extracted_data.items():
                 self.data.setdefault(k, v)
         else:
@@ -377,7 +764,7 @@ class Agent:
         if start_url:
             pb.mark_navigated(start_url)
 
-        if self.cfg.plan_first and not self.cfg.offline and self.playbook is None:
+        if self.cfg.plan_first and not self.cfg.offline and not had_explicit_playbook:
             els = "\n".join(f'{e["role"]} "{e["name"]}"' for e in snap["elements"][:40])
             prompt = (
                 f"Task: {task}\nData keys: {list(self.data)}\nCurrent screen: {snap['title']} ({snap['url']})\n"
@@ -400,7 +787,7 @@ class Agent:
                     if llm_stages:
                         pb.stages = llm_stages
                         pb.ensure_active()
-            except Exception as e:  # noqa: BLE001  planning is advisory; never block the run
+            except Exception as e:  # noqa: BLE001
                 self.tel.emit("warn", f"planner unavailable: {type(e).__name__}: {str(e)[:100]}")
 
         self.playbook = pb
@@ -423,14 +810,12 @@ class Agent:
         url = snap.get("url", "")
         n_els = len(snap.get("elements", []))
 
-        # Check if the active window/page matches target expectations
         is_target_lost = False
         target_win = getattr(self.br, "target_window", None)
         if isinstance(target_win, str) and target_win and target_win.lower() not in title.lower():
             is_target_lost = True
             self.tel.emit("warn", f"window drift detected: expected '{target_win}', active is '{title}'")
 
-        # Healing context if last action had no visible effect
         healing_context = ""
         if self.last_effect is False and self.last_action:
             healing_context = (
@@ -448,6 +833,18 @@ class Agent:
             "drift": is_target_lost,
             "healing_context": healing_context,
         }
+
+    @staticmethod
+    def _diff_effect(before_snap: dict, after_snap: dict) -> str:
+        if after_snap.get("url") != before_snap.get("url"):
+            return "url"
+        if after_snap.get("title") != before_snap.get("title"):
+            return "title"
+        b_dom = (before_snap.get("scroll"), before_snap.get("text", ""), json.dumps(before_snap.get("elements", []), sort_keys=True))
+        a_dom = (after_snap.get("scroll"), after_snap.get("text", ""), json.dumps(after_snap.get("elements", []), sort_keys=True))
+        if a_dom != b_dom:
+            return "dom"
+        return "none"
 
     async def _step(self, task: str, step: int) -> str:
         s = self.tel.stats
@@ -475,49 +872,105 @@ class Agent:
 
         el = self._resolve_el(snap, decision.get("target"))
         active_stage = self.playbook.ensure_active() if self.playbook else None
+        action_name = str(decision.get("action") or "wait")
+        target_label = el["name"] if el else decision.get("target")
 
-        # Step-by-step Co-Pilot gate (`--mode step`)
+        # Duplicate guard: never repeat an identical click on a sensitive button or an already-effective submit
+        # on the exact same DOM signature without fresh state change.
+        el_name_low = (el.get("name", "") if el else "").strip().lower()
+        dom_sig = f"{snap.get('url','')}|{(snap.get('text') or '')[:200]}"
+        sens_sig = (dom_sig, action_name, el_name_low)
+        if action_name == "click" and el is not None:
+            if sens_sig in self._executed_sensitive_sigs:
+                self.tel.emit("warn", f'blocked duplicate sensitive action on "{el["name"]}"')
+                return "noeffect"
+            is_submit_btn = el.get("type") == "submit" or any(w in el_name_low for w in ("submit", "create", "register", "send"))
+            if is_submit_btn and (dom_sig, el_name_low) in self._executed_submit_sigs:
+                self.tel.emit("warn", f'blocked duplicate submit click on "{el["name"]}"')
+                return "noeffect"
+            if el.get("disabled"):
+                # Wait briefly for async validation if model selected a still-disabled button
+                if hasattr(self.br, "wait_ready") and asyncio.iscoroutinefunction(self.br.wait_ready):
+                    await asyncio.sleep(0.5)
+                    snap_re = await self.br.snapshot()
+                    el_re = self._resolve_el(snap_re, el.get("name") or el.get("id"))
+                    if el_re and not el_re.get("disabled"):
+                        snap = snap_re
+                        el = el_re
+                    else:
+                        self.tel.emit("warn", f'target "{el["name"]}" is still disabled; waiting')
+                        return "noeffect"
+
         if self.cfg.mode == "step":
             conf_val = decision.get("confidence")
             conf_txt = f"{conf_val:.2f}" if isinstance(conf_val, (int, float)) else "-"
             r = await self._ask(
                 "approve",
-                f'Step #{step}: {decision.get("action")} -> "{el["name"] if el else decision.get("target")}" (conf={conf_txt}). Execute?',
+                f'Step #{step}: {action_name} -> "{target_label}" (conf={conf_txt}). Execute?',
             )
             if not r["ok"]:
-                return "denied"
+                return "awaiting_input" if r.get("awaiting_input") else "denied"
 
-        if decision.get("action") == "click" and await self._is_sensitive(decision, el, active_stage):
+        is_sens = action_name == "click" and await self._is_sensitive(decision, el, active_stage)
+        if is_sens:
             r = await self._ask("approve", f'Sensitive action: click "{el["name"] if el else "?"}". Allow?')
             if not r["ok"]:
-                return "denied"
-        if decision.get("action") == "click" and self._is_oauth_gate(el, snap):
+                return "awaiting_input" if r.get("awaiting_input") else "denied"
+        if action_name == "click" and self._is_oauth_gate(el, snap):
             r = await self._ask("approve", f'OAuth or credential check: "{el["name"] if el else snap.get("title", "auth")}". Proceed?')
             if not r["ok"]:
-                return "denied"
+                return "awaiting_input" if r.get("awaiting_input") else "denied"
 
-        before = (snap["url"], snap.get("scroll"), snap.get("text", ""), json.dumps(snap["elements"], sort_keys=True))
-        target_label = el["name"] if el else decision.get("target")
+        before_probe: dict[str, Any] = {}
+        if hasattr(self.br, "probe_before_action") and asyncio.iscoroutinefunction(self.br.probe_before_action):
+            try:
+                before_probe = await self.br.probe_before_action()
+            except Exception:
+                before_probe = {}
+
         self.tel.emit(
             "step",
-            f'#{step} {decision.get("action")} -> {target_label}',
+            f"#{step} {action_name} -> {target_label}",
             n=step,
-            action=decision.get("action"),
+            action=action_name,
             target=target_label,
             el_id=el["id"] if el else None,
             bbox=el.get("bbox") if el else None,
             via=via,
             confidence=decision.get("confidence"),
         )
+        await self._hud_delay(el)
 
-        self.last_action = decision.get("action")
+        self.last_action = action_name
         self.last_target = str(target_label) if target_label is not None else None
 
+        t_settle0 = time.monotonic()
         ok = await self._act(decision, task, snap)
-        await self.br.settle()
-        if self.cfg.step_delay > 0:
-            await asyncio.sleep(self.cfg.step_delay)     # live-tunable observability pause
+        if not ok and self.awaiting_input:
+            return "awaiting_input"
+
+        settle_rep = None
+        if hasattr(self.br, "settle_action") and asyncio.iscoroutinefunction(self.br.settle_action):
+            settle_rep = await self.br.settle_action(before_probe, action=action_name)
+        else:
+            await self.br.settle()
+
+        obs_pause = self.cfg.effective_step_delay()
+        if obs_pause > 0:
+            await asyncio.sleep(obs_pause)
+
         after = await self.br.snapshot()
+        effect_kind = self._diff_effect(snap, after) if ok else "none"
+
+        # P1-2: if settle timed out / saw no change on a real action, wait once more (up to 4s) and re-diff
+        if ok and effect_kind == "none" and action_name != "wait":
+            if hasattr(self.br, "settle_action") and asyncio.iscoroutinefunction(self.br.settle_action):
+                settle_rep = await self.br.settle_action(before_probe, action=action_name, timeout_ms=4000, quiet_ms=350)
+                after = await self.br.snapshot()
+                effect_kind = self._diff_effect(snap, after)
+
+        settle_ms = settle_rep.elapsed_ms if settle_rep is not None else int((time.monotonic() - t_settle0) * 1000)
+
         after_img = None
         if self.cfg.vision:
             try:
@@ -526,14 +979,43 @@ class Agent:
                 after_img = None
         self.tel.update_frame(after, after_img)
 
-        changed = (after["url"], after.get("scroll"), after.get("text", ""), json.dumps(after["elements"], sort_keys=True)) != before
-        self.last_effect = bool(ok and changed)
-        self.tel.emit("result", "effect observed" if (ok and changed) else "no visible effect", n=step, ok=bool(ok and changed))
-        self._log_example(task, snap, decision, via, ok and changed)
+        changed = ok and (effect_kind != "none" or action_name == "wait")
+        self.last_effect = bool(changed)
+        if is_sens and ok:
+            self._executed_sensitive_sigs.add(sens_sig)
+        if action_name == "click" and el is not None and changed:
+            if el.get("type") == "submit" or any(w in el_name_low for w in ("submit", "create", "register", "send")):
+                self._executed_submit_sigs.add((f"{after.get('url','')}|{(after.get('text') or '')[:200]}", el_name_low))
+                self._executed_submit_sigs.add((dom_sig, el_name_low))
 
-        if ok and changed and self.playbook:
+        hist_item = {
+            "step": step,
+            "action": action_name,
+            "target": str(target_label or ""),
+            "effect": effect_kind if ok else "none",
+            "url": after.get("url", ""),
+        }
+        self.history.append(hist_item)
+        self.step_trace.append({
+            **hist_item,
+            "via": via,
+            "conf": decision.get("confidence"),
+            "settle_ms": settle_ms,
+        })
+
+        self.tel.emit(
+            "result",
+            f"effect:{effect_kind}" if (ok and effect_kind != "none") else ("waited" if (ok and action_name == "wait") else "no visible effect"),
+            n=step,
+            ok=bool(changed),
+            effect=effect_kind if ok else "none",
+            settle_ms=settle_ms,
+        )
+        self._log_example(task, snap, decision, via, bool(changed))
+
+        if ok and effect_kind != "none" and self.playbook:
             completed = self.playbook.record_effect(
-                action=str(decision.get("action") or ""),
+                action=action_name,
                 target_name=str(target_label or ""),
                 step_num=step,
                 confidence=decision.get("confidence"),
@@ -549,7 +1031,7 @@ class Agent:
                     stages=[st.to_dict() for st in self.playbook.stages],
                 )
 
-        if not (ok and changed):
+        if not changed:
             self.tel.emit("warn", f"action had no visible effect ({decision})")
             return "noeffect"
         return "ok"
@@ -569,21 +1051,25 @@ class Agent:
         return None
 
     async def _is_sensitive(self, d: dict, el: dict | None, active_stage: Stage | None = None) -> bool:
-        name = (el["name"] if el else "").lower()
-        stage_sens = bool(active_stage and active_stage.sensitive and active_stage.target_hint and active_stage.target_hint.lower() in name)
+        name = el["name"] if el else ""
+        stage_sens = bool(
+            active_stage
+            and active_stage.sensitive
+            and active_stage.target_hint
+            and active_stage.target_hint.lower() in name.lower()
+        )
         return (
             d.get("sensitive_p", 0.0) >= self.cfg.sensitive_threshold
-            or any(w in name for w in SENSITIVE_WORDS)
+            or is_sensitive_label(name)
             or stage_sens
         )
 
     def _is_oauth_gate(self, el: dict | None, snap: dict) -> bool:
-        if not self.cfg.voice_prompt or not el:
+        if not el:
             return False
         name = el.get("name", "").lower()
         return any(w in name for w in OAUTH_WORDS)
 
-    # -- the retry ladder ---------------------------------------------------
     async def _decide(self, task: str, snap: dict, img_b64: str | None = None, healing_hint: str = "") -> tuple[dict, str]:
         hint = healing_hint or ""
         images = [img_b64] if img_b64 else None
@@ -591,7 +1077,7 @@ class Agent:
         for attempt in range(1, self.cfg.max_attempts + 1):
             self.tel.stats.attempt = attempt
             res = await self.clef.decide(
-                _compact(snap, hint, self._notes_text(), current_stage=stage_ctx),
+                _compact(snap, hint, self._notes_text(), current_stage=stage_ctx, history=self.history),
                 _questions(task, snap, stage_context=stage_ctx),
                 images_b64=images,
             )
@@ -613,12 +1099,13 @@ class Agent:
     async def _rewrite(self, task: str, snap: dict, guess: dict, prev: str, stage_ctx: str = "") -> str:
         self.tel.set_state("rewriting", self.cfg.rewriter_model)
         els = "\n".join(
-            f'{e["id"]}: {e["role"]} "{e["name"]}" value="{e["value"]}" empty={e["empty"]}'
+            f'{e["id"]}: {e["role"]} "{e["name"]}" value="{e["value"]}" empty={e["empty"]} disabled={e.get("disabled")}'
             for e in snap["elements"]
         )
         stage_line = f"Current playbook stage: {stage_ctx}\n" if stage_ctx else ""
+        hist_line = f"Recent history: {json.dumps(self.history[-4:])}\n" if self.history else ""
         prompt = (
-            f"Task: {task}\n{stage_line}Page: {snap['title']} ({snap['url']})\nElements:\n{els}\n"
+            f"Task: {task}\n{stage_line}{hist_line}Page: {snap['title']} ({snap['url']})\nElements:\n{els}\n"
             f"A classifier was unsure; its guess: {guess}. Previous hint: {prev or 'none'}\n"
             f"User notes: {self._notes_text() or 'none'}\n"
             "In <=2 short sentences, state the single best next step and why (which empty field is next, "
@@ -628,12 +1115,16 @@ class Agent:
 
     async def _llm_decide(self, task: str, snap: dict, healing_hint: str = "", stage_ctx: str = "") -> dict:
         self.tel.emit("escalate", f"LLM decides ({self.cfg.escalation_model})")
-        els = "\n".join(f'{e["id"]}: {e["role"]} "{e["name"]}" value="{e["value"]}"' for e in snap["elements"])
+        els = "\n".join(
+            f'{e["id"]}: {e["role"]} "{e["name"]}" value="{e["value"]}" disabled={e.get("disabled")}'
+            for e in snap["elements"]
+        )
         healing_block = f"\nFailure / Healing Note: {healing_hint}\n" if healing_hint else ""
         stage_line = f"Active stage: {stage_ctx}\n" if stage_ctx else ""
+        hist_line = f"History: {json.dumps(self.history[-6:])}\n" if self.history else ""
         prompt = (
-            f"Task: {task}\n{stage_line}Data keys: {list(self.data)}\nUser notes: {self._notes_text() or 'none'}\n"
-            f"Page: {snap['title']}\nText: {snap['text'][:400]}\n"
+            f"Task: {task}\n{stage_line}{hist_line}Data keys: {list(self.data)}\nUser notes: {self._notes_text() or 'none'}\n"
+            f"Page: {snap['title']} ({snap['url']})\nText: {snap['text'][:800]}\n"
             f"{healing_block}"
             f"Elements:\n{els}\n"
             "Reply ONLY a single JSON object (no markdown, no other text): "
@@ -655,7 +1146,6 @@ class Agent:
             "sensitive_p": 1.0 if j.get("sensitive") else 0.0,
         }
 
-    # -- acting -------------------------------------------------------------
     async def _act(self, d: dict, task: str, snap: dict) -> bool:
         self.tel.set_state("acting")
         action, target = d.get("action"), d.get("target")
@@ -675,7 +1165,7 @@ class Agent:
                 el = self._resolve_el(snap, target)
                 el_id = int(el["id"]) if el else None
                 key = "Enter"
-                self.tel.emit("act", f"press {key}" + (f' on #{el_id}' if el_id else ""))
+                self.tel.emit("act", f"press {key}" + (f" on #{el_id}" if el_id else ""))
                 if hasattr(self.br, "press"):
                     try:
                         await self.br.press(key, el_id)
@@ -684,7 +1174,7 @@ class Agent:
                     return True
                 return False
             if action == "wait" or target in (None, "None", "null", "", "0", "-1"):
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.6)
                 return action == "wait" or target in ("0", "-1")
             el = self._resolve_el(snap, target)
             if action == "fill":
@@ -693,7 +1183,6 @@ class Agent:
                     return False
                 return await self._fill(task, el)
             if el and el.get("tag") in ("input", "textarea", "select") and el.get("type") not in ("checkbox", "radio", "submit", "button"):
-                # model said "click" on a textbox/select: treat as fill, the useful interpretation
                 return await self._fill(task, el)
             el_id = int(el["id"]) if el else (int(target) if str(target).isdigit() and int(target) > 0 else None)
             if el_id is None:
@@ -702,6 +1191,8 @@ class Agent:
             self.tel.emit("act", f'click #{el_id} "{el["name"] if el else "?"}"')
             await self.br.click(el_id)
             return True
+        except NavigationError:
+            raise
         except Exception as e:  # noqa: BLE001
             self.tel.emit("error", f"act failed: {type(e).__name__}: {str(e)[:120]}")
             return False
@@ -710,20 +1201,17 @@ class Agent:
         text = await self._text_for(task, el)
         if text is None:
             return False
-        # Never log the value, only which field was filled.
         self.tel.emit("act", f'fill #{el["id"]} "{el["name"]}"')
         await self.br.fill(int(el["id"]), text)
         return True
 
     async def _text_for(self, task: str, el: dict) -> str | None:
-        """Values never reach a model: it only ever sees field names and data *keys*."""
         name = (el["name"] + " " + el.get("type", "")).lower()
-        # Check active Playbook stage value_key hint first if available in self.data
         if self.playbook:
             cur = self.playbook.ensure_active()
             if cur and cur.value_key and cur.value_key in self.data and cur.value_key.lower() in name:
                 return self.data[cur.value_key]
-        for k, v in self.data.items():           # deterministic match first (free + instant)
+        for k, v in self.data.items():
             if k.lower() in name:
                 return v
         key = _slug(el["name"])
@@ -738,7 +1226,7 @@ class Agent:
         if not r["ok"] or r.get("value") is None:
             return None
         self.data[key] = r["value"]
-        if r.get("save", True):                   # saved to secrets.env only after the task succeeds
+        if r.get("save", True):
             self.new_secrets[key] = r["value"]
         return r["value"]
 
@@ -753,14 +1241,14 @@ class Agent:
             self.on_saved(names)
 
     def _log_example(self, task, snap, decision, via, ok) -> None:
-        """Training data for later RL fine-tuning of the decision model."""
         try:
             state = _compact(snap)
             state.pop("images", None)
             state.pop("image", None)
+            self.train_log.parent.mkdir(parents=True, exist_ok=True)
             if self.train_log.exists() and self.train_log.stat().st_size > MAX_LOG_BYTES:
                 self.train_log.replace(self.train_log.with_suffix(".jsonl.1"))
-            with self.train_log.open("a") as f:
+            with self.train_log.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps({
                         "t": time.time(),
