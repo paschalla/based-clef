@@ -143,7 +143,10 @@ async def _collect_final_and_screenshot(rt: Any, run_id: str) -> tuple[dict[str,
         except Exception:
             snap = {}
     if not snap:
-        snap = getattr(rt.tel, "_last_snapshot", None) or {}
+        raw_snap = getattr(rt.tel, "last_snapshot", None)
+        if not isinstance(raw_snap, dict):
+            raw_snap = getattr(rt.tel, "_last_snapshot", None)
+        snap = raw_snap if isinstance(raw_snap, dict) else {}
 
     final_info = {
         "url": str(snap.get("url", "") or ""),
@@ -163,11 +166,13 @@ async def _collect_final_and_screenshot(rt: Any, run_id: str) -> tuple[dict[str,
         except Exception:
             shot_str = ""
     if not shot_str:
-        b64 = getattr(rt.tel, "_last_frame_b64", None)
-        if b64:
+        raw_b64 = getattr(rt.tel, "last_frame_b64", None)
+        if not isinstance(raw_b64, str):
+            raw_b64 = getattr(rt.tel, "_last_frame_b64", None)
+        if isinstance(raw_b64, str) and raw_b64:
             try:
                 shots_dir.mkdir(parents=True, exist_ok=True)
-                shot_path.write_bytes(base64.b64decode(b64))
+                shot_path.write_bytes(base64.b64decode(raw_b64))
                 shot_str = str(shot_path)
             except Exception:
                 shot_str = ""
