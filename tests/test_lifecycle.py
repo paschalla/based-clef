@@ -349,9 +349,20 @@ class TestLifecycleAndMCP(unittest.IsolatedAsyncioTestCase):
 
             run_data = json.loads(da_mcp.get_run(res["run_id"]))
             self.assertTrue(run_data.get("summary", {}).get("found") or run_data.get("found"))
+            self.assertEqual(run_data.get("run_id"), res["run_id"])
+            self.assertIsInstance(run_data["events"], list)
+            self.assertTrue(all(isinstance(ev, dict) for ev in run_data["events"]))
+            self.assertGreaterEqual(len(run_data["events"]), 2)
 
-            closed = json.loads(await da_mcp.close_browser())
-            self.assertTrue(closed["closed"])
+            # Verify Telemetry.last_snapshot + last_frame_b64 fallback when driver.page is None (desktop_task)
+            rt_now = da_mcp.get_runtime()
+            await da_mcp.close_browser()
+            tiny_jpg_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            rt_now.tel.update_frame({"url": "x11://WezTerm", "title": "WezTerm", "text": "DESKTOP_READY", "elements": []}, tiny_jpg_b64)
+            desk_final, desk_shot = await da_mcp._collect_final_and_screenshot(rt_now, "desk-fallback-test")
+            self.assertEqual(desk_final["title"], "WezTerm")
+            self.assertEqual(desk_final["text_excerpt"], "DESKTOP_READY")
+            self.assertTrue(Path(desk_shot).exists())
         finally:
             sys.stdout = real_stdout
             if da_mcp._runtime is not None:

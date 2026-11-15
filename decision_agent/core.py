@@ -600,13 +600,16 @@ class OpenAIDecisionClient:
         tok = self.cfg.openai_api_key or self.cfg.api_token
         return {"Authorization": f"Bearer {tok}"} if tok else {}
 
-    def _model_name(self) -> str:
-        # If decision_model was left at Cloudflare's default @cf/cloudflare/clef*, use escalation_model unless also @cf/
-        dm = self.cfg.decision_model
+    @staticmethod
+    def resolve_model(cfg: Config) -> str:
+        dm = cfg.decision_model
         if dm.startswith("@cf/cloudflare/clef"):
-            if not self.cfg.escalation_model.startswith("@cf/"):
-                return self.cfg.escalation_model
+            if not cfg.escalation_model.startswith("@cf/"):
+                return cfg.escalation_model
         return dm
+
+    def _model_name(self) -> str:
+        return self.resolve_model(self.cfg)
 
     async def decide(self, state: Any, questions: dict, images_b64: list[str] | None = None) -> dict:
         model = self._model_name()

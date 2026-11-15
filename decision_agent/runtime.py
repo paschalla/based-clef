@@ -34,7 +34,7 @@ def _backend_labels(
     if cfg.offline or isinstance(clef, HeuristicClefClient):
         s1 = "heuristic"
     elif isinstance(clef, OpenAIDecisionClient):
-        s1 = f"openai:{cfg.openai_base_url.rstrip('/')}/{cfg.rewriter_model}"
+        s1 = f"openai:{cfg.openai_base_url.rstrip('/')}/{OpenAIDecisionClient.resolve_model(cfg)}"
     else:
         s1 = f"cloudflare:{cfg.decision_model}"
 

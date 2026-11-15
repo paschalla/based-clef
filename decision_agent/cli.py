@@ -234,7 +234,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
     elif cfg.account_id and cfg.api_token:
         s1_backend = f"cloudflare:{cfg.decision_model}"
     elif cfg.openai_base_url:
-        s1_backend = f"openai:{cfg.openai_base_url.rstrip('/')}/{cfg.rewriter_model}"
+        s1_backend = f"openai:{cfg.openai_base_url.rstrip('/')}/{OpenAIDecisionClient.resolve_model(cfg)}"
     else:
         s1_backend = "unconfigured"
 
