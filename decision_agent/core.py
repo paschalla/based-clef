@@ -756,12 +756,25 @@ class HeuristicClefClient:
                 "task complete",
                 "report generated:",
                 "confirmation #",
+                "payment_sent",
+                "submitted",
             )
         ):
             if "log out" not in directive:
                 done_p = 0.96
         elif "all " in stage_text and "planned stages completed" in stage_text:
             done_p = 0.94
+        elif "(verify)" in stage_text:
+            m_ver = re.search(r"\[target='([^']+)'\]", stage_text) or re.search(r"['\"]([^'\"]+)['\"]", stage_text)
+            if m_ver and m_ver.group(1).strip().lower() in page_text:
+                done_p = 0.96
+        else:
+            m_qver = re.search(
+                r"\b(?:verify|confirm|check|ensure|expect|see|shows?)\b[^.;\n]*?['\"]([^'\"]{2,120})['\"]",
+                task_text,
+            )
+            if m_qver and m_qver.group(1).strip().lower() in page_text and not stage_text:
+                done_p = 0.96
 
         explicit_id = None
         m_id = re.search(r"#(\d+)\b", f"{notes_text} {hint_text}")
