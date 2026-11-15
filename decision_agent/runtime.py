@@ -25,7 +25,11 @@ class Runtime:
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def set_driver(self, driver: str) -> None:
-        if not driver or driver == self.cfg.driver:
+        if not driver:
+            return
+        same_driver = driver == self.cfg.driver
+        same_headless = getattr(self.driver, "headless", None) == self.cfg.headless
+        if same_driver and (driver == "desktop" or same_headless):
             return
         await self.driver.close()
         self.cfg.driver = driver
