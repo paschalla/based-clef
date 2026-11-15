@@ -213,6 +213,7 @@ def _cmd_init() -> int:
 def _cmd_doctor(as_json: bool = False) -> int:
     from . import __version__
     from .browser import ProfileLockedError, _check_profile_lock, find_browser_executable
+    from .core import OpenAIDecisionClient
 
     cfg = Config.from_env()
     env_file = _resolve_env_path()
