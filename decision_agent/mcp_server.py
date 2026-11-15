@@ -185,9 +185,16 @@ def _format_task_response(
 ) -> str:
     ag = rt.agent
     stats = rt.tel.stats
-    awaiting = bool(getattr(ag, "awaiting_input", False)) or getattr(ag, "last_reason", "") == "awaiting_input"
-    last_outcome = getattr(ag, "last_outcome", "") or ""
-    last_reason = reason_override or getattr(ag, "last_reason", "") or ("verified" if ok else "failed")
+    raw_awaiting = getattr(ag, "awaiting_input", False)
+    raw_reason = getattr(ag, "last_reason", "")
+    raw_outcome = getattr(ag, "last_outcome", "")
+    last_outcome = raw_outcome if isinstance(raw_outcome, str) else ""
+    last_reason = (
+        reason_override
+        or (raw_reason if isinstance(raw_reason, str) and raw_reason else "")
+        or ("verified" if ok else "failed")
+    )
+    awaiting = (raw_awaiting is True) or (last_reason == "awaiting_input")
 
     if ok:
         status = "success"
@@ -198,15 +205,18 @@ def _format_task_response(
     else:
         status = "failed"
 
-    hist_ms: list[int] = list(getattr(rt.driver, "ready_history_ms", []) or [])
+    raw_hist = getattr(rt.driver, "ready_history_ms", None)
+    hist_ms: list[int] = [int(x) for x in raw_hist] if isinstance(raw_hist, (list, tuple)) else []
     last_ready = getattr(rt.driver, "last_ready", None)
+    raw_lr = getattr(last_ready, "reason", "none") if last_ready is not None else "none"
     readiness_obj = {
-        "last_reason": getattr(last_ready, "reason", "none") if last_ready is not None else "none",
+        "last_reason": raw_lr if isinstance(raw_lr, str) else "none",
         "avg_ms": int(round(sum(hist_ms) / len(hist_ms))) if hist_ms else 0,
         "max_ms": int(max(hist_ms)) if hist_ms else 0,
     }
 
-    raw_trace = list(getattr(ag, "step_trace", []) or [])
+    raw_trace_attr = getattr(ag, "step_trace", None)
+    raw_trace = list(raw_trace_attr) if isinstance(raw_trace_attr, (list, tuple)) else []
     trace_out = [
         {
             "step": t.get("step"),
@@ -218,20 +228,27 @@ def _format_task_response(
             "conf": t.get("conf"),
         }
         for t in raw_trace
+        if isinstance(t, dict)
     ]
 
-    ver_obj = dict(getattr(ag, "last_verification", None) or {"evidence": "", "passes": 0})
+    raw_ver = getattr(ag, "last_verification", None)
+    ver_obj = dict(raw_ver) if isinstance(raw_ver, dict) else {"evidence": "", "passes": 0}
     ver_obj.setdefault("evidence", "")
     ver_obj.setdefault("passes", 0)
 
-    backend_obj = rt.backend_summary() if hasattr(rt, "backend_summary") else {}
-    run_id = str(getattr(ag, "run_id", "") or getattr(stats, "run_id", "") or "")
+    raw_backend = rt.backend_summary() if hasattr(rt, "backend_summary") and callable(rt.backend_summary) else {}
+    backend_obj = raw_backend if isinstance(raw_backend, dict) else {}
+    raw_rid = getattr(ag, "run_id", "")
+    raw_srid = getattr(stats, "run_id", "")
+    run_id = raw_rid if isinstance(raw_rid, str) and raw_rid else (raw_srid if isinstance(raw_srid, str) else "")
+    raw_step = getattr(stats, "step", 0)
+    steps_n = int(raw_step) if isinstance(raw_step, (int, float)) else len(trace_out)
     elapsed_val = round(elapsed_override if elapsed_override is not None else float(stats.elapsed()), 2)
 
     payload: dict[str, Any] = {
         "status": status,
         "reason": last_reason,
-        "steps": int(getattr(stats, "step", 0) or len(trace_out)),
+        "steps": steps_n,
         "elapsed_s": elapsed_val,
         "final": final_info,
         "verification": ver_obj,
@@ -242,7 +259,7 @@ def _format_task_response(
         "backend": backend_obj,
     }
     pending_ask = getattr(ag, "pending_ask", None)
-    if pending_ask:
+    if isinstance(pending_ask, dict) and pending_ask:
         payload["pending_ask"] = pending_ask
     return json.dumps(payload)
 
