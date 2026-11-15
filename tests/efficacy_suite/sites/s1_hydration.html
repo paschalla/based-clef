@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>S1 Hydration & Async Report</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 36px; }
+    .card { max-width: 560px; background: #1e293b; border-radius: 10px; padding: 24px; border: 1px solid #334155; }
+    .skeleton { height: 42px; background: #334155; border-radius: 6px; padding: 10px 14px; color: #94a3b8; }
+    button { padding: 11px 18px; border-radius: 6px; border: 0; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
+    #done { margin-top: 18px; padding: 12px; background: #064e3b; border-radius: 6px; color: #a7f3d0; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Analytics Telemetry Portal</h2>
+    <div id="mount">
+      <div id="boot-skeleton" class="skeleton shimmer" aria-busy="true" role="progressbar">
+        Loading workspace controls...
+      </div>
+    </div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const hydrateMs = Number(params.get('hydrate_ms') || 900);
+    const renderMs = Number(params.get('render_ms') || 450);
+    const mount = document.getElementById('mount');
+
+    setTimeout(() => {
+      mount.innerHTML = `
+        <p>Quarterly telemetry snapshot is ready to compile.</p>
+        <button id="generate-btn" type="button">Generate Report</button>
+        <div id="output"></div>
+      `;
+      const btn = document.getElementById('generate-btn');
+      const out = document.getElementById('output');
+      let clicked = false;
+      btn.addEventListener('click', async () => {
+        if (clicked) return;
+        clicked = true;
+        btn.disabled = true;
+        out.innerHTML = `<div class="skeleton loading" aria-busy="true">Compiling report...</div>`;
+        const res = await fetch(`/api/s1-report?delay=${renderMs}`);
+        const data = await res.json();
+        out.innerHTML = `<div id="done">Report generated: ${data.code} — Task complete</div>`;
+      });
+    }, hydrateMs);
+  </script>
+</body>
+</html>

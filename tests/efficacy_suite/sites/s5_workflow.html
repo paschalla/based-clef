@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>S5 Multi-Step Provisioning Wizard</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 36px; }
+    .card { max-width: 560px; background: #1e293b; border-radius: 10px; padding: 24px; border: 1px solid #334155; }
+    button, a.cta { display: inline-block; padding: 10px 16px; border-radius: 6px; border: 0; background: #38bdf8; color: #0f172a; font-weight: 700; text-decoration: none; cursor: pointer; margin-top: 12px; }
+    input { width: 100%; padding: 9px 12px; margin: 10px 0; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; box-sizing: border-box; }
+    .skeleton { padding: 14px; background: #334155; border-radius: 6px; color: #cbd5e1; }
+    #confirm-box { padding: 14px; background: #064e3b; border-radius: 8px; color: #a7f3d0; font-weight: 700; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card" id="wizard"></div>
+  <script>
+    const wizard = document.getElementById('wizard');
+    const path = location.pathname;
+    const params = new URLSearchParams(location.search);
+
+    if (path.endsWith('/confirm')) {
+      const cluster = params.get('cluster') || 'fleet-alpha';
+      document.title = 'Confirmation Portal';
+      wizard.innerHTML = `
+        <h2>Step 4 of 4 — Provisioning Settlement</h2>
+        <div class="skeleton shimmer" aria-busy="true">Allocating nodes for ${cluster}...</div>
+      `;
+      setTimeout(() => {
+        wizard.innerHTML = `
+          <h2>Step 4 of 4 — Provisioning Complete</h2>
+          <div id="confirm-box">Confirmation #CF-2026-8821 — Cluster ${cluster} active — Task complete</div>
+        `;
+      }, 2000);
+    } else {
+      function renderStep1() {
+        wizard.innerHTML = `
+          <h2>Step 1 of 4 — Start Cluster Wizard</h2>
+          <p>Begin a new compute reservation workflow.</p>
+          <button id="step1-btn" type="button">Start Provisioning</button>
+        `;
+        document.getElementById('step1-btn').addEventListener('click', () => {
+          history.pushState({ step: 2 }, '', '/s5/step2');
+          renderStep2();
+        });
+      }
+
+      function renderStep2() {
+        wizard.innerHTML = `
+          <h2>Step 2 of 4 — Cluster Identity</h2>
+          <label for="cluster-inp">Cluster Name</label>
+          <input id="cluster-inp" name="cluster" type="text" placeholder="Cluster Name" required>
+          <button id="step2-btn" type="button">Continue to Review</button>
+        `;
+        document.getElementById('step2-btn').addEventListener('click', () => {
+          const cname = document.getElementById('cluster-inp').value.trim() || 'fleet-alpha';
+          history.pushState({ step: 3, cname }, '', '/s5/step3');
+          renderStep3(cname);
+        });
+      }
+
+      function renderStep3(cname) {
+        wizard.innerHTML = `
+          <h2>Step 3 of 4 — Launch Confirmation Tab</h2>
+          <p>Review complete for <strong>${cname}</strong>. Open the confirmation portal in a new tab.</p>
+          <a id="step3-link" class="cta" href="/s5/confirm?cluster=${encodeURIComponent(cname)}" target="_blank" rel="noopener">Open Confirmation Tab</a>
+        `;
+      }
+
+      renderStep1();
+    }
+  </script>
+</body>
+</html>

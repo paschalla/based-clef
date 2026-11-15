@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>S3 Async Modal & Debounced Validation</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 36px; }
+    .card { max-width: 520px; background: #1e293b; border-radius: 10px; padding: 24px; border: 1px solid #334155; }
+    button { padding: 10px 16px; border-radius: 6px; border: 0; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
+    button:disabled { background: #475569; color: #94a3b8; cursor: not-allowed; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: flex; align-items: center; justify-content: center; }
+    .modal { width: 420px; background: #1e293b; border: 1px solid #64748b; border-radius: 10px; padding: 22px; }
+    input { width: 100%; padding: 9px 11px; margin: 10px 0; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; box-sizing: border-box; }
+    .hint { font-size: 13px; color: #fcd34d; margin-bottom: 10px; min-height: 20px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Address Book Drafts</h2>
+    <p>Add a local contact note to your scratchpad directory.</p>
+    <button id="open-modal-btn" type="button">Open Contact Modal</button>
+    <div id="boot-area"></div>
+    <div id="result-area"></div>
+  </div>
+  <div id="modal-root"></div>
+  <script>
+    const openBtn = document.getElementById('open-modal-btn');
+    const bootArea = document.getElementById('boot-area');
+    const modalRoot = document.getElementById('modal-root');
+    const resultArea = document.getElementById('result-area');
+    let debounceTimer = null;
+    let submitting = false;
+
+    openBtn.addEventListener('click', () => {
+      bootArea.innerHTML = `<div class="loading" aria-busy="true">Opening contact dialog...</div>`;
+      setTimeout(() => {
+        bootArea.innerHTML = '';
+        modalRoot.innerHTML = `
+          <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Contact Draft">
+            <div class="modal">
+              <h3>New Contact Draft</h3>
+              <label for="contact-email">Contact Email</label>
+              <input id="contact-email" name="email" type="email" placeholder="Contact Email" required>
+              <div id="val-status" class="hint">Enter a valid @paschalla.dev address</div>
+              <button id="save-contact" type="button" disabled aria-disabled="true">Save Contact</button>
+            </div>
+          </div>
+        `;
+        const emailInp = document.getElementById('contact-email');
+        const valStatus = document.getElementById('val-status');
+        const submitBtn = document.getElementById('save-contact');
+
+        emailInp.addEventListener('input', () => {
+          submitBtn.disabled = true;
+          submitBtn.setAttribute('aria-disabled', 'true');
+          valStatus.className = 'hint loading';
+          valStatus.setAttribute('aria-busy', 'true');
+          valStatus.textContent = 'Validating email...';
+          if (debounceTimer) clearTimeout(debounceTimer);
+          const val = emailInp.value.trim();
+          debounceTimer = setTimeout(async () => {
+            const r = await fetch(`/api/validate-email?email=${encodeURIComponent(val)}`);
+            const d = await r.json();
+            valStatus.className = 'hint';
+            valStatus.removeAttribute('aria-busy');
+            if (d.valid) {
+              valStatus.textContent = 'Verified directory format';
+              submitBtn.disabled = false;
+              submitBtn.removeAttribute('aria-disabled');
+            } else {
+              valStatus.textContent = 'Invalid email format';
+            }
+          }, 800);
+        });
+
+        submitBtn.addEventListener('click', async () => {
+          if (submitBtn.disabled || submitting) return;
+          submitting = true;
+          valStatus.className = 'hint loading';
+          valStatus.setAttribute('aria-busy', 'true');
+          valStatus.textContent = 'Saving draft...';
+          const r = await fetch('/api/s3-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: emailInp.value.trim() }),
+          });
+          const d = await r.json();
+          modalRoot.innerHTML = '';
+          resultArea.innerHTML = `<p id="contact-done">Contact saved for ${d.email} (post #${d.count}) — Task complete</p>`;
+        });
+      }, 600);
+    });
+  </script>
+</body>
+</html>

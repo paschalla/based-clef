@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>S4 Lazy Scroll Inventory</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 32px; }
+    .wrap { max-width: 620px; margin: 0 auto; }
+    .item-row { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 26px 18px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center; }
+    button { padding: 8px 14px; border-radius: 6px; border: 0; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
+    #loader { padding: 14px; text-align: center; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="main">
+    <h2>Fleet Sensor Inventory</h2>
+    <p>Scroll down or load additional pages to locate Node-pirouteship-42.</p>
+    <div id="list"></div>
+    <div id="footer">
+      <button id="load-more-btn" type="button">Load more sensors</button>
+    </div>
+  </div>
+  <script>
+    const list = document.getElementById('list');
+    const footer = document.getElementById('footer');
+    let currentPage = 0;
+    let loading = false;
+
+    const pages = [
+      ['Node-rack-01', 'Node-rack-02', 'Node-rack-03', 'Node-rack-04', 'Node-rack-05', 'Node-rack-06'],
+      ['Node-edge-07', 'Node-edge-08', 'Node-edge-09', 'Node-edge-10', 'Node-edge-11', 'Node-edge-12'],
+      ['Node-gateway-13', 'Node-gateway-14', 'Node-pirouteship-42']
+    ];
+
+    function openSensor(name) {
+      history.pushState({ sensor: name }, '', `/s4/detail/${encodeURIComponent(name)}`);
+      document.title = `Sensor ${name}`;
+      document.getElementById('main').innerHTML = `
+        <h2>Sensor Detail: ${name}</h2>
+        <p id="sensor-status">${name} — Online (Telemetry nominal) — Task complete</p>
+      `;
+    }
+
+    async function loadNextPage() {
+      if (loading || currentPage >= pages.length) return;
+      loading = true;
+      if (currentPage > 0) {
+        const spin = document.createElement('div');
+        spin.id = 'loader';
+        spin.className = 'loading';
+        spin.setAttribute('aria-busy', 'true');
+        spin.textContent = 'Loading next sensor batch...';
+        footer.prepend(spin);
+        await new Promise(r => setTimeout(r, 350));
+        spin.remove();
+      }
+      const items = pages[currentPage];
+      currentPage += 1;
+      for (const name of items) {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+        row.innerHTML = `<span>${name}</span><button type="button" data-name="${name}">Inspect ${name}</button>`;
+        row.querySelector('button').addEventListener('click', () => openSensor(name));
+        list.appendChild(row);
+      }
+      if (currentPage >= pages.length) {
+        footer.innerHTML = `<div style="color:#64748b;padding:8px;">All ${pages.length} pages loaded.</div>`;
+      }
+      loading = false;
+    }
+
+    document.getElementById('load-more-btn').addEventListener('click', () => loadNextPage());
+    window.addEventListener('scroll', () => {
+      if ((window.innerHeight + window.scrollY) >= document.body.offsetHeight - 120) {
+        loadNextPage();
+      }
+    });
+
+    loadNextPage();
+  </script>
+</body>
+</html>

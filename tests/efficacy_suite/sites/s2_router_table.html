@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>S2 SPA Router & Async Table</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 32px; }
+    nav { display: flex; gap: 12px; margin-bottom: 20px; }
+    nav button { padding: 8px 14px; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: #e2e8f0; cursor: pointer; }
+    .panel { max-width: 680px; background: #1e293b; border-radius: 10px; padding: 22px; border: 1px solid #334155; }
+    input { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; width: 280px; margin-bottom: 14px; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
+    .skeleton { padding: 14px; background: #334155; border-radius: 6px; color: #cbd5e1; }
+    .inspect-btn { padding: 5px 10px; border-radius: 4px; border: 0; background: #38bdf8; color: #0f172a; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <nav>
+    <button id="nav-home" type="button">Overview</button>
+    <button id="nav-orders" type="button">Orders</button>
+  </nav>
+  <div class="panel" id="view">
+    <h2>Operations Overview</h2>
+    <p>Select Orders from the navigation bar to search hardware shipments.</p>
+  </div>
+  <script>
+    const view = document.getElementById('view');
+    let allOrders = [];
+
+    function renderOrdersTable(filterText) {
+      const q = (filterText || '').toLowerCase().trim();
+      const rows = allOrders.filter(r => !q || r.id.toLowerCase().includes(q) || r.item.toLowerCase().includes(q));
+      const tbody = document.getElementById('orders-tbody');
+      if (!tbody) return;
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td>${r.id}</td>
+          <td>${r.item}</td>
+          <td>${r.status}</td>
+          <td><button class="inspect-btn" data-id="${r.id}" data-item="${r.item}">Open ${r.id}</button></td>
+        </tr>
+      `).join('');
+      tbody.querySelectorAll('.inspect-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const oid = btn.getAttribute('data-id');
+          const item = btn.getAttribute('data-item');
+          history.pushState({ route: 'detail', oid }, '', `/s2/orders/${oid}`);
+          document.title = `Order ${oid}`;
+          view.innerHTML = `
+            <h2>Order Detail: ${oid}</h2>
+            <p id="order-detail">Hardware Item: <strong>${item}</strong> — Status: Shipped — Task complete</p>
+          `;
+        });
+      });
+    }
+
+    document.getElementById('nav-orders').addEventListener('click', async () => {
+      history.pushState({ route: 'orders' }, '', '/s2/orders');
+      document.title = 'Orders Directory';
+      view.innerHTML = `<div class="skeleton shimmer" aria-busy="true">Fetching orders ledger...</div>`;
+      const res = await fetch('/api/orders?delay=1500');
+      const data = await res.json();
+      allOrders = data.orders;
+      view.innerHTML = `
+        <h2>Hardware Orders</h2>
+        <input id="order-search" name="query" type="search" placeholder="Filter orders" aria-label="Filter orders">
+        <table>
+          <thead><tr><th>Order ID</th><th>Item</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody id="orders-tbody"></tbody>
+        </table>
+      `;
+      const inp = document.getElementById('order-search');
+      inp.addEventListener('input', () => renderOrdersTable(inp.value));
+      renderOrdersTable('');
+    });
+  </script>
+</body>
+</html>

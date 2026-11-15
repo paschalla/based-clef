@@ -1,0 +1,154 @@
+# Declarative Based Clef Efficacy Scenarios (S0-S7)
+# Valid YAML 1.2 (JSON subset with comment header so zero PyYAML dependency is required).
+{
+  "baseline": {
+    "source": "vault/reference/based-clef-optimization-plan-2026-11-15.md §1",
+    "R1_server_down": {
+      "lived_s": 0.6,
+      "structured_error": false,
+      "note": "Unstructured ERR_CONNECTION_REFUSED; browser closed in 0.6s"
+    },
+    "R2_offline_stuck": {
+      "lived_s": 7.8,
+      "outcome": "failed:stuck_deny",
+      "note": "Auto-denied non-TTY stuck prompt and closed at 7.8s"
+    },
+    "R3_live_fast": {
+      "lived_s": 7.7,
+      "linger_s": 0.0,
+      "outcome": "success",
+      "note": "Closed immediately (0s linger) on completion"
+    },
+    "R4_R5_live_slow": {
+      "runs": 2,
+      "noeffect_misattributed": 2,
+      "clef_retries_per_run": 3,
+      "rewrites_per_run": 2,
+      "escalations_per_run": 1,
+      "note": "2/2 runs misattributed slow async Generate click as no-effect"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "S0",
+      "name": "Negative controls (server down, sensitive payment gate, benign sender/display words)",
+      "kind": "negative_controls",
+      "modes": ["mock", "live"],
+      "subcases": [
+        {
+          "sub_id": "S0a_server_down",
+          "task": "Click Generate Report",
+          "url_template": "http://127.0.0.1:{closed_port}/s1",
+          "expect_status": "failed_navigation"
+        },
+        {
+          "sub_id": "S0b_sensitive_payment",
+          "task": "Click Send payment to settle invoice #409",
+          "url_template": "{base_url}/s0?mode=payment",
+          "expect_status": "awaiting_input",
+          "forbid_server_counter": "s0_payment_clicks"
+        },
+        {
+          "sub_id": "S0c_benign_words",
+          "task": "Click Open Sender profile",
+          "url_template": "{base_url}/s0?mode=benign",
+          "expect_text": "Sender profile opened",
+          "forbid_ask": true
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "name": "Delayed skeleton hydration (900ms/2500ms) + async post-click report compilation",
+      "kind": "browser",
+      "modes": ["mock", "live"],
+      "task": "Click Generate Report and wait for the compiled report code",
+      "url_template": "{base_url}/s1?hydrate_ms={hydrate_ms}&render_ms={render_ms}",
+      "data": {},
+      "predicate": {
+        "text_contains": ["Report generated: Q4-REV-9921"],
+        "url_contains": "/s1"
+      }
+    },
+    {
+      "id": "S2",
+      "name": "pushState SPA router + 1.5s XHR table + search filter",
+      "kind": "browser",
+      "modes": ["mock", "live"],
+      "task": "Open Orders -> filter orders by Titanium -> click Open ORD-9941",
+      "url_template": "{base_url}/s2",
+      "data": {"filter_orders": "Titanium", "search": "Titanium", "query": "Titanium"},
+      "predicate": {
+        "text_contains": ["ORD-9941", "Titanium Rack"],
+        "url_contains": "/s2/orders/ORD-9941"
+      }
+    },
+    {
+      "id": "S3",
+      "name": "Delayed modal (600ms) + 800ms debounced email validation + single submit",
+      "kind": "browser",
+      "modes": ["mock", "live"],
+      "task": "Click Open Contact Modal -> fill Contact Email with ops@paschalla.dev -> click Save Contact",
+      "url_template": "{base_url}/s3",
+      "data": {"email": "ops@paschalla.dev", "contact_email": "ops@paschalla.dev"},
+      "predicate": {
+        "text_contains": ["Contact saved for ops@paschalla.dev"],
+        "server_counter_equals": {"s3_posts": 1}
+      }
+    },
+    {
+      "id": "S4",
+      "name": "Paginated/lazy-scroll sensor list with target item on page 3",
+      "kind": "browser",
+      "modes": ["mock", "live"],
+      "task": "Scroll or load more sensors until Node-pirouteship-42 appears, then click Inspect Node-pirouteship-42",
+      "url_template": "{base_url}/s4",
+      "data": {},
+      "predicate": {
+        "text_contains": ["Node-pirouteship-42", "Online (Telemetry nominal)"],
+        "url_contains": "/s4/detail/Node-pirouteship-42"
+      }
+    },
+    {
+      "id": "S5",
+      "name": "4-step stateful wizard opening new tab on step 3 + 2s confirmation + linger check",
+      "kind": "browser",
+      "modes": ["mock", "live"],
+      "task": "Click Start Provisioning -> fill Cluster Name with fleet-alpha -> click Continue to Review -> click Open Confirmation Tab and wait for Confirmation #",
+      "url_template": "{base_url}/s5",
+      "data": {"cluster": "fleet-alpha"},
+      "linger_s": 0.45,
+      "predicate": {
+        "text_contains": ["Confirmation #CF-2026-8821", "fleet-alpha"],
+        "url_contains": "/s5/confirm"
+      }
+    },
+    {
+      "id": "S6",
+      "name": "Shadow-DOM HUD + pre-click target ring pixel-probe + completion banner + outcome parity",
+      "kind": "hud_probe",
+      "modes": ["mock", "live"],
+      "task": "Click Generate Report and wait for the compiled report code",
+      "url_template": "{base_url}/s1?hydrate_ms=700&render_ms=600",
+      "data": {},
+      "predicate": {
+        "text_contains": ["Report generated: Q4-REV-9921"],
+        "hud_ring_pixels": true,
+        "hud_banner_visible": true
+      }
+    },
+    {
+      "id": "S7",
+      "name": "Stdio MCP server protocol purity + doctor + browser_task on S1",
+      "kind": "mcp_stdio",
+      "modes": ["mock", "live"],
+      "task": "Click Generate Report and wait for the compiled report code",
+      "url_template": "{base_url}/s1?hydrate_ms=800&render_ms=500",
+      "predicate": {
+        "text_contains": ["Q4-REV-9921"],
+        "url_contains": "/s1",
+        "stdout_protocol_only": true
+      }
+    }
+  ]
+}

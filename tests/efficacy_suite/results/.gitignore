@@ -1,0 +1,5 @@
+# Ignore timestamped run outputs and rolling `latest/` symlink/copy by default;
+# commit canonical baseline/verification scorecards explicitly when desired.
+20*/
+latest/
+*.png

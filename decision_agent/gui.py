@@ -425,16 +425,56 @@ class DecisionTk:
                     action = ev.get("action", "")
                     target = str(ev.get("target", ""))
                     via = ev.get("via", "")
-                    tree.insert("", "end", iid=f"step_{n}", values=(n, action.upper(), target, "Executing...", f"via {via}"), tags=("executing",))
+                    conf = ev.get("confidence")
+                    conf_str = f" conf={conf:.2f}" if isinstance(conf, (int, float)) else ""
+                    tree.insert(
+                        "", "end", iid=f"step_{n}",
+                        values=(n, action.upper(), target, "Executing...", f"via {via}{conf_str}"),
+                        tags=("executing",),
+                    )
                     tree.see(f"step_{n}")
+                    bbox = ev.get("bbox")
+                    if (
+                        bbox
+                        and self.rt.cfg.driver == "desktop"
+                        and self.rt.cfg.highlight
+                        and hasattr(self, "highlight")
+                    ):
+                        lbl = f'{str(action).upper()} "{target[:36]}"' if target else str(action).upper()
+                        self.highlight.show(
+                            tuple(bbox),
+                            self.rt.cfg.highlight_color,
+                            self.rt.cfg.highlight_thickness,
+                            max(self.rt.cfg.highlight_decay, self.rt.cfg.highlight_delay + 0.8),
+                            label=lbl,
+                        )
                 elif kind == "result":
                     n = ev.get("n", "")
                     ok = ev.get("ok", False)
+                    eff = ev.get("effect") or ("ok" if ok else "none")
                     iid = f"step_{n}"
                     if tree.exists(iid):
                         cur = list(tree.item(iid, "values"))
-                        cur[3] = "Completed" if ok else "No Effect"
+                        cur[3] = f"✓ {eff}" if ok else f"⚠ {eff}"
                         tree.item(iid, values=cur, tags=("success" if ok else "warning",))
+                elif kind == "ask":
+                    if ev.get("awaiting_input") and self.rt.cfg.driver == "desktop" and hasattr(self, "highlight"):
+                        prompt_txt = str(ev.get("prompt") or ev.get("msg") or "Awaiting human input")
+                        self.highlight.show_banner(f"HOLD — {prompt_txt}", kind="hold", duration=0.0)
+                elif kind == "task":
+                    phase = ev.get("phase")
+                    msg_txt = str(ev.get("msg") or "")
+                    outcome = str(ev.get("outcome") or "").lower()
+                    if (
+                        (phase == "end" or outcome or msg_txt.lower().startswith(("complete", "stopped", "failed")))
+                        and self.rt.cfg.driver == "desktop"
+                        and hasattr(self, "highlight")
+                    ):
+                        b_kind = "success" if ("success" in outcome or msg_txt.lower().startswith("complete")) else (
+                            "hold" if "await" in outcome else "error"
+                        )
+                        linger = max(2.0, self.rt.cfg.effective_linger_s())
+                        self.highlight.show_banner(f"based-clef: {outcome or msg_txt}", kind=b_kind, duration=linger)
                 elif kind == "highlight":
                     bbox = ev.get("bbox")
                     if bbox and self.rt.cfg.highlight and hasattr(self, "highlight"):
@@ -443,6 +483,7 @@ class DecisionTk:
                             self.rt.cfg.highlight_color,
                             self.rt.cfg.highlight_thickness,
                             self.rt.cfg.highlight_decay,
+                            label=str(ev.get("msg") or ""),
                         )
 
         n_lines = int(self.text.index("end-1c").split(".")[0])
