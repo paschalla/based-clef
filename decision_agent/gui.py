@@ -24,7 +24,9 @@ LABELS = {
 
 
 def _alert(prompt: str) -> None:
-    """Soft sound + low-urgency notification; never blocks and never raises."""
+    """Soft sound + low-urgency notification; never blocks, respects NO_NOTIFY env."""
+    if os.environ.get("GEMINI_SYNC_NO_NOTIFY") == "1" or os.environ.get("BASED_CLEF_NO_NOTIFY") == "1":
+        return
     for cmd in (["paplay", "--volume=32000", SOUND], ["notify-send", "-u", "low", "based-clef", prompt]):
         try:
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
