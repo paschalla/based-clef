@@ -803,7 +803,11 @@ class HeuristicClefClient:
                 etype = e.get("type")
                 if tag == "select":
                     cur_val = str(e.get("value") or "").lower()
-                    opts = [o.strip().lower() for o in str(e.get("options") or "").split(",") if o.strip()]
+                    raw_opts = e.get("options")
+                    if isinstance(raw_opts, list):
+                        opts = [str(o).strip().lower() for o in raw_opts if str(o).strip()]
+                    else:
+                        opts = [o.strip().lower() for o in str(raw_opts or "").split(",") if o.strip()]
                     wanted_opt = next((o for o in opts if o != cur_val and (o in stage_text or o in task_text)), None)
                     if wanted_opt:
                         nm = (e.get("name", "") + " " + wanted_opt).lower()
