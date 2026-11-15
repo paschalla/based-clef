@@ -130,6 +130,8 @@ class Config:
     offline: bool = False            # deterministic local heuristic engine (no API token needed)
     browser_path: str = ""           # optional explicit Chrome/Chromium binary path
     save_playbook: str = ""          # optional path to export verified playbook JSON
+    openai_base_url: str = ""        # optional OpenAI-compatible VLM/LLM base URL (e.g. http://aw:4444/v1)
+    openai_api_key: str = ""         # optional API key for openai_base_url
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -146,6 +148,8 @@ class Config:
         c.max_attempts = int(_env_get("BASED_CLEF_MAX_ATTEMPTS", "DECISION_MAX_ATTEMPTS", c.max_attempts))
         c.max_steps = int(_env_get("BASED_CLEF_MAX_STEPS", "DECISION_MAX_STEPS", c.max_steps))
         c.ask_timeout = float(_env_get("BASED_CLEF_ASK_TIMEOUT", "DECISION_ASK_TIMEOUT", c.ask_timeout))
+        if _env_has("BASED_CLEF_HEADLESS", "DECISION_HEADLESS"):
+            c.headless = str(_env_get("BASED_CLEF_HEADLESS", "DECISION_HEADLESS", "")).lower() in ("1", "true", "yes", "on")
         if _env_has("BASED_CLEF_DRIVER", "DECISION_DRIVER"):
             c.driver = str(_env_get("BASED_CLEF_DRIVER", "DECISION_DRIVER", c.driver))
         if _env_has("BASED_CLEF_VISION", "DECISION_VISION"):
@@ -159,7 +163,7 @@ class Config:
         if _env_has("BASED_CLEF_HIGHLIGHT_DELAY", "DECISION_HIGHLIGHT_DELAY"):
             c.highlight_delay = float(_env_get("BASED_CLEF_HIGHLIGHT_DELAY", "DECISION_HIGHLIGHT_DELAY", c.highlight_delay))
         if _env_has("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY"):
-            c.step_delay = float(_env_get("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY", c.step_delay))
+            c.step_delay = float(_env_get("BASED_CLEF_STEP_DELAY", "DECISION_STEP_DELAY", c.highlight_delay if False else c.step_delay))
         if _env_has("BASED_CLEF_HIGHLIGHT_DECAY", "DECISION_HIGHLIGHT_DECAY"):
             c.highlight_decay = float(_env_get("BASED_CLEF_HIGHLIGHT_DECAY", "DECISION_HIGHLIGHT_DECAY", c.highlight_decay))
         if _env_has("BASED_CLEF_PLAN", "DECISION_PLAN"):
@@ -172,18 +176,22 @@ class Config:
             c.offline = str(_env_get("BASED_CLEF_OFFLINE", "DECISION_OFFLINE", "")).lower() in ("1", "true", "yes")
         if _env_has("BASED_CLEF_BROWSER_PATH", "DECISION_BROWSER_PATH"):
             c.browser_path = str(_env_get("BASED_CLEF_BROWSER_PATH", "DECISION_BROWSER_PATH", ""))
+        if _env_has("BASED_CLEF_OPENAI_BASE_URL", "OPENAI_BASE_URL"):
+            c.openai_base_url = str(_env_get("BASED_CLEF_OPENAI_BASE_URL", "OPENAI_BASE_URL", ""))
+        if _env_has("BASED_CLEF_OPENAI_API_KEY", "OPENAI_API_KEY"):
+            c.openai_api_key = str(_env_get("BASED_CLEF_OPENAI_API_KEY", "OPENAI_API_KEY", ""))
         return c
 
     def has_credentials(self) -> bool:
-        return bool(self.account_id and self.api_token)
+        return bool((self.account_id and self.api_token) or self.openai_base_url)
 
     def require(self) -> None:
         if self.offline:
             return
         if not self.has_credentials():
             raise SystemExit(
-                f"Missing CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN (looked in {_resolve_env_path()}).\n"
-                "Run `bclef init` to configure Cloudflare Workers AI credentials, or pass `--offline` for local sandbox mode."
+                f"Missing CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN or OPENAI_BASE_URL (looked in {_resolve_env_path()}).\n"
+                "Run `bclef init` to configure credentials, set OPENAI_BASE_URL, or pass `--offline` for local sandbox mode."
             )
 
 
