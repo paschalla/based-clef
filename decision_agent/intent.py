@@ -11,27 +11,17 @@ from pathlib import Path
 import re
 from typing import Any
 
-SENSITIVE_STAGE_WORDS = (
-    "pay", "buy", "purchase", "delete", "remove", "destroy", "drop",
-    "send", "submit order", "place order", "confirm order", "checkout",
-    "transfer", "unsubscribe", "cancel subscription", "revoke",
-)
-
-_URL_RE = re.compile(r"\b((?:https?|file)://[^\s<>\"')]+)", re.I)
-# Match bare domains like `wikipedia.org` or `console.groq.com/keys` NOT preceded by `@` (emails)
-_DOMAIN_RE = re.compile(
-    r"(?<![@\w/])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
-    r"\.(?:com|org|net|io|ai|dev|app|edu|gov|co|uk|de|fr|xyz|sh|gg|me|info)(?:/[^\s<>\"'),;]*)?)",
+SENSITIVE_STAGE_RE = re.compile(
+    r"\b(?:pay|payment|buy|purchase|delete|remove|destroy|drop|send|checkout|transfer|unsubscribe|revoke)\b"
+    r"|\b(?:submit|place)\s+order\b"
+    r"|\bconfirm\s+(?:order|payment|purchase|deletion|transfer)\b"
+    r"|\bcancel\s+subscription\b",
     re.I,
 )
-_EMAIL_RE = re.compile(r"\b([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)\b")
-_PIPELINE_SPLIT_RE = re.compile(r"\s*(?:->|=>|»|\|\|)\s*")
-_NUMBERED_SPLIT_RE = re.compile(r"(?:^|\s+)(?:\d+[\.\)]\s+)")
 
 
 def _is_sensitive_text(text: str) -> bool:
-    low = text.lower()
-    return any(w in low for w in SENSITIVE_STAGE_WORDS)
+    return bool(SENSITIVE_STAGE_RE.search(text or ""))
 
 
 def _slug_key(text: str) -> str:
