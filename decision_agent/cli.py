@@ -6,12 +6,12 @@ import asyncio
 import getpass
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import webbrowser
-from pathlib import Path
 
-from .core import APP_NAME, LOG_DIR, Config, _resolve_env_path
+from .core import APP_NAME, Config, ProfileLockedError if False else Exception, _resolve_env_path, _resolve_log_dir  # noqa: F401
 from .intent import Playbook, compile_intent_fast
 
 DEMO = Path(__file__).parent / "demo" / "login.html"
@@ -70,7 +70,6 @@ async def _plain(rt, task: str, data: dict[str, str], url: str | None, playbook:
         term_h = shutil.get_terminal_size().lines
         s = rt.tel.stats
 
-        # Probability gates sub-line
         gates = []
         for label, val, color in (
             ("P1[tgt]", s.p_target, "bright_magenta"),
@@ -108,7 +107,7 @@ async def _plain(rt, task: str, data: dict[str, str], url: str | None, playbook:
 
     live = Live(view(), refresh_per_second=10, screen=False, get_renderable=view)
 
-    async def _ask(kind: str, prompt: str, secret: bool = False, name: str | None = None) -> dict:
+    async def _ask_tty(kind: str, prompt: str, secret: bool = False, name: str | None = None) -> dict:
         def _call() -> dict:
             paused = live.is_started
             if paused:
@@ -121,10 +120,30 @@ async def _plain(rt, task: str, data: dict[str, str], url: str | None, playbook:
 
         return await asyncio.to_thread(_call)
 
-    rt.agent.ask = _ask
+    if rt.cfg.interactive:
+        rt.agent.ask = _ask_tty
+    else:
+        rt.agent.ask = None
+
     with live:
         ok = await rt.run_task(task, data, url, playbook=playbook)
-    await rt.shutdown()
+
+    browser_open = rt.cfg.driver != "desktop" and getattr(rt.driver, "page", None) is not None
+    should_hold = browser_open and not rt.cfg.headless and (rt.cfg.keep_open or not ok or rt.agent.awaiting_input)
+    if should_hold:
+        if rt.cfg.interactive:
+            why = "--keep-open" if rt.cfg.keep_open else (rt.agent.last_reason or "inspection")
+            print(f"[{APP_NAME}] Browser held open ({why}). Press Enter or Ctrl+C to close.", file=sys.stderr)
+            try:
+                await asyncio.to_thread(input)
+            except (EOFError, KeyboardInterrupt):
+                pass
+        else:
+            linger = rt.cfg.effective_linger_s()
+            if linger > 0:
+                await asyncio.sleep(linger)
+
+    await rt.shutdown(reason="complete" if ok else (rt.agent.last_reason or "shutdown"))
     return ok
 
 
@@ -142,6 +161,7 @@ def _print_overview() -> int:
     tbl.add_row("bclef studio", "Launch Based Clef Studio web UI (live viewport + blueprint editor)")
     tbl.add_row('bclef run "<intent>"', "Compile natural intent or `->` shorthand & execute")
     tbl.add_row('bclef plan "<intent>"', "Preview compiled Action Sequence Blueprint without acting")
+    tbl.add_row("bclef trace [last|<run_id>]", "Inspect structured per-run JSONL trace (`-f`, `-s`, `--json`)")
     tbl.add_row("bclef playbook <file.json>", "Execute a saved, parameterized Playbook")
     tbl.add_row("bclef demo [--offline]", "Run bundled demo (zero API keys needed with --offline)")
     tbl.add_row("bclef gui", "Launch floating X11 always-on-top HUD")
@@ -191,7 +211,8 @@ def _cmd_init() -> int:
 
 
 def _cmd_doctor(as_json: bool = False) -> int:
-    from .browser import find_browser_executable
+    from . import __version__
+    from .browser import ProfileLockedError, _check_profile_lock, find_browser_executable
 
     cfg = Config.from_env()
     env_file = _resolve_env_path()
@@ -199,6 +220,32 @@ def _cmd_doctor(as_json: bool = False) -> int:
     channel, exe = find_browser_executable(cfg.browser_path)
     has_xdotool = shutil.which("xdotool") is not None
     has_tesseract = shutil.which("tesseract") is not None
+    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or ""
+    profile_dir = Path(cfg.user_data_dir or "~/.config/based-clef/chrome_profile").expanduser()
+    profile_locked = False
+    try:
+        _check_profile_lock(profile_dir)
+    except ProfileLockedError:
+        profile_locked = True
+
+    if cfg.offline:
+        s1_backend = "heuristic"
+    elif cfg.account_id and cfg.api_token:
+        s1_backend = f"cloudflare:{cfg.decision_model}"
+    elif cfg.openai_base_url:
+        s1_backend = f"openai:{cfg.openai_base_url.rstrip('/')}/{cfg.rewriter_model}"
+    else:
+        s1_backend = "unconfigured"
+
+    if cfg.offline:
+        s2_backend = "heuristic"
+    elif cfg.openai_base_url:
+        s2_backend = f"openai:{cfg.openai_base_url.rstrip('/')}/{cfg.escalation_model}"
+    elif cfg.account_id and cfg.api_token:
+        s2_backend = f"cloudflare:{cfg.escalation_model}"
+    else:
+        s2_backend = "unconfigured"
+
     try:
         import mcp as _mcp  # noqa: F401
         has_mcp = True
@@ -206,12 +253,19 @@ def _cmd_doctor(as_json: bool = False) -> int:
         has_mcp = False
 
     report = {
+        "version": __version__,
         "python": sys.version.split()[0],
         "env_file": str(env_file),
         "env_file_exists": env_file.exists(),
         "env_permissions_0600": env_mode_ok,
-        "cloudflare_credentials": cfg.has_credentials(),
+        "cloudflare_credentials": bool(cfg.account_id and cfg.api_token),
+        "openai_base_url": bool(cfg.openai_base_url),
+        "system1_backend": s1_backend,
+        "system2_backend": s2_backend,
         "decision_model": cfg.decision_model,
+        "display": display,
+        "profile_dir": str(profile_dir),
+        "profile_locked": profile_locked,
         "browser": channel or exe or "playwright-default",
         "browser_found": bool(channel or exe),
         "desktop_xdotool": has_xdotool,
@@ -235,8 +289,11 @@ def _cmd_doctor(as_json: bool = False) -> int:
         tbl.add_row(name, badge, detail)
 
     row("Python >= 3.11", sys.version_info >= (3, 11), report["python"])
-    row("Cloudflare Workers AI Creds", cfg.has_credentials(), f"{env_file} ({'found' if env_file.exists() else 'use `bclef init` or `--offline`'})", optional=True)
+    row("System-1 Backend", cfg.has_credentials() or cfg.offline, s1_backend, optional=True)
+    row("System-2 Backend", cfg.has_credentials() or cfg.offline, s2_backend, optional=True)
     row("Config Permissions (0600)", env_mode_ok, "strict owner-only" if env_mode_ok else f"run: chmod 600 {env_file}")
+    row("Display (`DISPLAY`)", bool(display), display or "headless-only (no DISPLAY set)", optional=True)
+    row("Browser Profile", not profile_locked, f"{profile_dir} ({'LOCKED' if profile_locked else 'unlocked'})")
     row("Browser Engine", bool(channel or exe), str(channel or exe or "run `playwright install chromium`"))
     row("MCP Server SDK", has_mcp, "ready (`bclef mcp`)" if has_mcp else "pip install -e '.[mcp]'", optional=True)
     row("Desktop X11 (`xdotool`)", has_xdotool, "ready" if has_xdotool else "install xdotool for --driver desktop", optional=True)
@@ -308,6 +365,9 @@ def main(argv: list[str] | None = None) -> int:
     raw_args = sys.argv[1:] if argv is None else argv
     if not raw_args:
         return _print_overview()
+    if raw_args[0] == "trace":
+        from . import trace
+        return trace.main(raw_args[1:])
 
     p = argparse.ArgumentParser(
         prog=Path(sys.argv[0]).name if argv is None else "bclef",
@@ -328,6 +388,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None, help="enable/disable vision screenshots for Clef")
     r.add_argument("--highlight", action=argparse.BooleanOptionalAction, default=None, help="highlight target elements before acting")
     r.add_argument("--highlight-delay", type=float, default=None, help="delay in seconds for element highlight")
+    r.add_argument("--hud", action=argparse.BooleanOptionalAction, default=None, help="enable/disable in-page Shadow-DOM HUD")
+    r.add_argument("--keep-open", action="store_true", help="keep browser window open after completion")
+    r.add_argument("--linger", type=float, default=None, help="seconds to keep visible browser open after completion")
+    r.add_argument("--on-ask", choices=["wait", "deny", "hint"], default=None, help="non-interactive prompt policy")
+    r.add_argument("--profile", default=None, help="persistent browser user_data_dir path ('none' for ephemeral)")
     r.add_argument("--voice-prompt", action=argparse.BooleanOptionalAction, default=None, help="enable audible voice prompts on OAuth/credential checks")
     r.add_argument("--mode", choices=["autopilot", "preview", "step"], default=None, help="execution mode")
     r.add_argument("--preview", action="store_true", help="preview & confirm compiled blueprint before step 1")
@@ -343,11 +408,14 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--json", action="store_true", help="emit machine-readable Playbook JSON")
     pl.add_argument("--save", default=None, help="write Playbook JSON to path")
 
+    sub.add_parser("trace", help="inspect structured per-run trace (`bclef trace [last|<run_id>] [-f] [-s] [--json]`)")
+
     pb_p = sub.add_parser("playbook", help="run a saved Playbook JSON file")
     pb_p.add_argument("file", type=Path, help="path to .playbook.json")
     pb_p.add_argument("--url", default=None)
     pb_p.add_argument("--data", "-d", action="append", default=[])
     pb_p.add_argument("--headless", action="store_true")
+    pb_p.add_argument("--keep-open", action="store_true")
     pb_p.add_argument("--offline", action="store_true")
     pb_p.add_argument("--ui", choices=["plain", "tk", "web"], default="plain")
 
@@ -391,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     dm = sub.add_parser("demo", help="run on the bundled demo page")
     dm.add_argument("--offline", action="store_true", help="force local heuristic sandbox engine")
     dm.add_argument("--headless", action="store_true")
+    dm.add_argument("--keep-open", action="store_true")
     dm.add_argument("--portal", action="store_true", help="run multi-step API Console demo instead of login demo")
     dm.add_argument("--ui", choices=["plain", "tk", "web"], default="plain")
 
@@ -415,16 +484,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if ns.cmd == "studio":
         cfg = Config.from_env()
+        cfg.surface = "studio"
+        cfg.interactive = False
         cfg.headless = ns.headless
         if ns.offline or not cfg.has_credentials():
             cfg.offline = True
-        cfg.step_delay = min(cfg.step_delay, 0.4)
+        cfg.step_delay = min(cfg.effective_step_delay(), 0.4)
+        cfg._step_delay_explicit = True
         rt = build(cfg)
         return _run_studio(rt, host=ns.host, port=ns.port, open_browser=ns.open)
 
     if ns.cmd == "gui":
         from .gui import DecisionTk
         cfg = Config.from_env()
+        cfg.surface = "gui"
+        cfg.interactive = True
         cfg.headless = ns.headless
         if ns.offline or not cfg.has_credentials():
             cfg.offline = True
@@ -439,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "ipc":
         from .ipc import DEFAULT_SOCK, IPCServer
         cfg = Config.from_env()
+        cfg.surface = "ipc"
+        cfg.interactive = False
         cfg.headless = True
         if ns.offline:
             cfg.offline = True
@@ -453,6 +529,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cfg = Config.from_env()
+    cfg.surface = "cli"
+    if cfg.interactive is None:
+        cfg.interactive = sys.stdin.isatty()
     loaded_playbook: Playbook | None = None
 
     if ns.cmd == "playbook":
@@ -461,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
         url = ns.url or loaded_playbook.start_url
         data = {**loaded_playbook.extracted_data, **_kv(ns.data)}
         cfg.headless = ns.headless
+        if getattr(ns, "keep_open", False):
+            cfg.keep_open = True
         if ns.offline:
             cfg.offline = True
         ui_mode = ns.ui
@@ -474,11 +555,14 @@ def main(argv: list[str] | None = None) -> int:
             url = DEMO.as_uri()
             data = {"email": "andy@example.com", "password": "hunter2"}
         cfg.headless = ns.headless
+        if getattr(ns, "keep_open", False):
+            cfg.keep_open = True
         if ns.offline or not cfg.has_credentials():
             if not cfg.has_credentials() and not ns.offline:
                 print(f"[{APP_NAME}] No Cloudflare credentials configured — running demo in local Sandbox Offline mode.", file=sys.stderr)
             cfg.offline = True
             cfg.step_delay = 0.25
+            cfg._step_delay_explicit = True
         ui_mode = ns.ui
     else:
         task = ns.task
@@ -486,6 +570,8 @@ def main(argv: list[str] | None = None) -> int:
         data = _kv(ns.data)
         ui_mode = ns.ui
         cfg.headless = ns.headless
+        if not cfg._step_delay_explicit:
+            cfg.step_delay = 0.0 if cfg.headless else 0.6
         if getattr(ns, "offline", False):
             cfg.offline = True
         if getattr(ns, "driver", None) is not None:
@@ -500,6 +586,16 @@ def main(argv: list[str] | None = None) -> int:
             cfg.highlight = ns.highlight
         if getattr(ns, "highlight_delay", None) is not None:
             cfg.highlight_delay = ns.highlight_delay
+        if getattr(ns, "hud", None) is not None:
+            cfg.hud = ns.hud
+        if getattr(ns, "keep_open", False):
+            cfg.keep_open = True
+        if getattr(ns, "linger", None) is not None:
+            cfg.linger_s = ns.linger
+        if getattr(ns, "on_ask", None) is not None:
+            cfg.on_ask = ns.on_ask
+        if getattr(ns, "profile", None) is not None:
+            cfg.user_data_dir = ns.profile
         if getattr(ns, "voice_prompt", None) is not None:
             cfg.voice_prompt = ns.voice_prompt
         if getattr(ns, "window", None) is not None:
@@ -514,6 +610,11 @@ def main(argv: list[str] | None = None) -> int:
             cfg.save_playbook = ns.save_playbook
         if getattr(ns, "playbook", None) is not None:
             loaded_playbook = Playbook.load(ns.playbook)
+
+    if ui_mode == "web":
+        cfg.surface = "studio"
+    elif ui_mode == "tk":
+        cfg.surface = "gui"
 
     rt = build(cfg)
 
@@ -539,7 +640,7 @@ def _stdin_has_data(timeout: float = 2.0) -> bool:
 
 
 async def _ask(ns) -> int:
-    from .core import ClefClient, HeuristicClefClient, Telemetry
+    from .core import ClefClient, HeuristicClefClient, OpenAIDecisionClient, Telemetry
 
     cfg = Config.from_env()
     if getattr(ns, "offline", False):
@@ -571,7 +672,13 @@ async def _ask(ns) -> int:
         q = {"type": "choice", "instructions": ns.question, "criteria": criteria}
     else:
         q = {"type": "noul", "instructions": ns.question}
-    c = HeuristicClefClient(cfg, Telemetry()) if cfg.offline else ClefClient(cfg, Telemetry())
+    tel = Telemetry()
+    if cfg.offline:
+        c = HeuristicClefClient(cfg, tel)
+    elif not (cfg.account_id and cfg.api_token) and cfg.openai_base_url:
+        c = OpenAIDecisionClient(cfg, tel)
+    else:
+        c = ClefClient(cfg, tel)
     res = await c.decide(state, {"q": q})
     print(json.dumps(res["answers"]["q"], indent=2))
     await c.http.aclose()
@@ -581,7 +688,7 @@ async def _ask(ns) -> int:
 def _tail(n: int, follow: bool) -> int:
     import time
 
-    path = LOG_DIR / "events.jsonl"
+    path = _resolve_log_dir() / "events.jsonl"
     if not path.exists():
         print("no log yet", file=sys.stderr)
         return 1
