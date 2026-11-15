@@ -279,6 +279,8 @@ class Agent:
         self.awaiting_input: bool = False
         self.pending_ask: dict[str, Any] | None = None
         self._answer_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._prequeued_answers: list[dict[str, Any]] = []
+        self._prequeued_data: dict[str, str] = {}
         self._executed_sensitive_sigs: set[tuple[str, str, str]] = set()
         self._executed_submit_sigs: set[tuple[str, str]] = set()
         self._noninteractive_stuck_escalated: bool = False
