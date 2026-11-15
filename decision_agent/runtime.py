@@ -109,7 +109,7 @@ class Runtime:
                 self.tel.emit("error", f"{type(e).__name__}: {str(e)[:200]}")
                 return False
             finally:
-                if started and self.cfg.headless:
+                if started and self.cfg.headless and self.cfg.driver != "desktop":
                     await self.driver.close()
 
     async def shutdown(self) -> None:
