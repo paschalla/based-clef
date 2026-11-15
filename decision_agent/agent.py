@@ -450,7 +450,13 @@ class Agent:
     ) -> bool:
         self.playbook = playbook
         effective_task = task or (playbook.goal if playbook else "")
-        self.data = {**load_secrets(), **(playbook.extracted_data if playbook else {}), **(data or {})}
+        self.data = {
+            **load_secrets(),
+            **self._prequeued_data,
+            **(playbook.extracted_data if playbook else {}),
+            **(data or {}),
+        }
+        self._prequeued_data.clear()
         self.new_secrets.clear()
         self.history.clear()
         self.step_trace.clear()

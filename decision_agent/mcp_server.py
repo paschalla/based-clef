@@ -480,8 +480,7 @@ def get_run(run_id: str = "last") -> str:
     try:
         from . import trace as _trace
         summary = _trace.summarize_run(run_id)
-        path = _trace.resolve_run_file(run_id)
-        events = _trace.load_run_events(path) if path is not None else []
+        events = _trace.load_run_events(run_id)
         return json.dumps({"summary": summary, "events": events}, default=str)
     except ImportError:
         pass

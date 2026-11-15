@@ -82,15 +82,15 @@ class TestMCPAndAuditFixes(unittest.IsolatedAsyncioTestCase):
         mock_rt.tel.stats.last_latency_ms = 120.0
 
         with patch("decision_agent.mcp_server.get_runtime", return_value=mock_rt):
-            res_b = await mcp_server.browser_task("Open page", url="https://example.com")
-            self.assertIn("SUCCESS", res_b)
+            res_b = json.loads(await mcp_server.browser_task("Open page", url="https://example.com"))
+            self.assertEqual(res_b["status"], "success")
             mock_rt.set_driver.assert_awaited_with("browser")
 
-            res_d = await mcp_server.desktop_task("Click button")
-            self.assertIn("SUCCESS", res_d)
+            res_d = json.loads(await mcp_server.desktop_task("Click button"))
+            self.assertEqual(res_d["status"], "success")
             mock_rt.set_driver.assert_awaited_with("desktop")
 
-            self.assertIn("True", mcp_server.hold_agent(True))
+            self.assertTrue(json.loads(mcp_server.hold_agent(True))["held"])
             mock_rt.agent.hold.assert_called_once_with(True)
 
             self.assertIn("hint1", mcp_server.send_agent_hint("hint1", remember=False))

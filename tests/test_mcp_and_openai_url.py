@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
-from based_clef import Config, LLMClient, Telemetry, build
+from based_clef import Config, LLMClient, OpenAIDecisionClient, Telemetry, build
 import based_clef.mcp_server as bc_mcp
 import decision_agent.mcp_server as da_mcp
 
@@ -17,20 +18,20 @@ class _DummyDesktopDriver:
     async def start(self) -> None:
         pass
 
-    async def close(self) -> None:
+    async def close(self, reason: str = "") -> None:
         self.closed = True
 
 
 class _DummyBrowserDriver:
     def __init__(self, headless: bool = True) -> None:
         self.headless = headless
-        self.page = object()
+        self.page = None
         self.closed = False
 
     async def start(self) -> None:
         pass
 
-    async def close(self) -> None:
+    async def close(self, reason: str = "") -> None:
         self.closed = True
 
 
@@ -38,9 +39,13 @@ def test_based_clef_mcp_reexport() -> None:
     assert bc_mcp.mcp is da_mcp.mcp
     assert bc_mcp.desktop_task is da_mcp.desktop_task
     assert bc_mcp.browser_task is da_mcp.browser_task
+    assert bc_mcp.answer_agent is da_mcp.answer_agent
+    assert bc_mcp.close_browser is da_mcp.close_browser
+    assert bc_mcp.doctor is da_mcp.doctor
+    assert bc_mcp.get_run is da_mcp.get_run
 
 
-def test_mcp_desktop_never_forces_headless(monkeypatch) -> None:
+def test_mcp_display_and_headless_defaults(monkeypatch) -> None:
     monkeypatch.setenv("BASED_CLEF_OFFLINE", "1")
     monkeypatch.delenv("BASED_CLEF_HEADLESS", raising=False)
     monkeypatch.delenv("DECISION_HEADLESS", raising=False)
@@ -48,8 +53,8 @@ def test_mcp_desktop_never_forces_headless(monkeypatch) -> None:
 
     da_mcp._runtime = None
     rt = da_mcp.get_runtime()
-    # Initial browser runtime defaults to headless=True
-    assert rt.cfg.headless is True
+    # P1-6: when DISPLAY is set and BASED_CLEF_HEADLESS is unset, browser defaults to visible (headless=False)
+    assert rt.cfg.headless is False
 
     dummy_desktop = _DummyDesktopDriver()
 
@@ -61,20 +66,21 @@ def test_mcp_desktop_never_forces_headless(monkeypatch) -> None:
     monkeypatch.setattr(rt, "set_driver", fake_set_driver)
     monkeypatch.setattr(rt, "run_task", AsyncMock(return_value=True))
 
-    res = asyncio.run(da_mcp.desktop_task("Focus terminal", window="WezTerm"))
-    assert "SUCCESS" in res
+    res = json.loads(asyncio.run(da_mcp.desktop_task("Focus terminal", window="WezTerm")))
+    assert res["status"] == "success"
     assert rt.cfg.headless is False
     assert rt.cfg.driver == "desktop"
     assert dummy_desktop.target_window == "WezTerm"
     assert os_environ_display() == ":0"
 
-    # Switching back to browser_task restores headless=True by default unless overridden
-    res_b = asyncio.run(da_mcp.browser_task("Open example.com", headless=False))
-    assert "SUCCESS" in res_b
-    assert rt.cfg.headless is False
+    res_b = json.loads(asyncio.run(da_mcp.browser_task("Open example.com", headless=True)))
+    assert res_b["status"] == "success"
+    assert rt.cfg.headless is True
 
-    res_b2 = asyncio.run(da_mcp.browser_task("Open example.com"))
-    assert "SUCCESS" in res_b2
+    # BASED_CLEF_HEADLESS=1 forces headless even when DISPLAY=:0
+    monkeypatch.setenv("BASED_CLEF_HEADLESS", "1")
+    res_b2 = json.loads(asyncio.run(da_mcp.browser_task("Open example.com")))
+    assert res_b2["status"] == "success"
     assert rt.cfg.headless is True
     da_mcp._runtime = None
 
@@ -100,4 +106,5 @@ def test_openai_base_url_runtime_without_cloudflare(monkeypatch) -> None:
     assert client._headers() == {"Authorization": "Bearer local-key"}
 
     rt = build(cfg)
+    assert isinstance(rt.clef, OpenAIDecisionClient)
     assert rt.llm._url() == "http://aw:4444/v1/chat/completions"

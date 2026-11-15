@@ -764,8 +764,8 @@ class HeuristicClefClient:
                 done_p = 0.96
         elif "all " in stage_text and "planned stages completed" in stage_text:
             done_p = 0.94
-        elif "(verify)" in stage_text:
-            m_ver = re.search(r"\[target='([^']+)'\]", stage_text) or re.search(r"['\"]([^'\"]+)['\"]", stage_text)
+        elif re.search(r":\s*(?:verify|confirm|check|ensure|expect|see)\b", stage_text):
+            m_ver = re.search(r"\(target hint:\s*([^)]+)\)", stage_text) or re.search(r"['\"]([^'\"]+)['\"]", stage_text)
             if m_ver and m_ver.group(1).strip().lower() in page_text:
                 done_p = 0.96
         else:
