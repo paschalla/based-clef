@@ -9,11 +9,17 @@ import re
 import subprocess
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 import uuid
 
 import httpx
 
-from .browser import BrowserDriver
+from .browser import (
+    BrowserBlockedError,
+    BrowserDriver,
+    BrowserNotStartedError,
+    BrowserPageClosedError,
+)
 from .core import (
     APP_NAME,
     LOG_DIR,
@@ -228,8 +234,92 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_") or "value"
 
 
+def detect_block_screen(snap: dict[str, Any] | None) -> dict[str, str] | None:
+    """Detect Cloudflare Turnstile, Google/SSO OAuth automated-browser rejection, or CAPTCHA walls."""
+    if not isinstance(snap, dict):
+        return None
+    raw_url = str(snap.get("url") or "")
+    raw_title = str(snap.get("title") or "")
+    raw_text = str(snap.get("full_text") or snap.get("text") or "")
+    raw_signals = snap.get("block_signals")
+
+    url_low = raw_url.lower()
+    title_norm = raw_title.replace("\u2019", "'").strip().lower()
+    text_norm = raw_text.replace("\u2019", "'").lower()
+    signals = {str(x) for x in raw_signals} if isinstance(raw_signals, (list, tuple, set)) else set()
+    try:
+        host = (urlsplit(url_low).hostname or "").lower()
+    except Exception:
+        host = ""
+
+    if (
+        "/signin/rejected" in url_low
+        or "this browser or app may not be secure" in text_norm
+        or ("couldn't sign you in" in text_norm and "try using a different browser" in text_norm)
+    ):
+        return {
+            "kind": "oauth_rejected",
+            "summary": "Automated browser rejected by OAuth/SSO sign-in ('This browser or app may not be secure')",
+            "url": raw_url,
+            "title": raw_title,
+        }
+
+    if (
+        host == "challenges.cloudflare.com"
+        or "/cdn-cgi/challenge-platform/" in url_low
+        or "cf_turnstile_iframe" in signals
+        or "cf_challenge_dom" in signals
+        or title_norm in ("just a moment...", "attention required! | cloudflare")
+        or "verify you are human by completing the action below" in text_norm
+        or ("sorry, you have been blocked" in text_norm and "cloudflare" in text_norm)
+    ):
+        return {
+            "kind": "turnstile",
+            "summary": "Blocked by Cloudflare Turnstile / anti-bot challenge",
+            "url": raw_url,
+            "title": raw_title,
+        }
+
+    if (
+        "captcha_challenge_iframe" in signals
+        or ("access to this page has been denied" in text_norm and "automation" in text_norm)
+        or "browser is being controlled by automated" in text_norm
+    ):
+        return {
+            "kind": "bot_challenge",
+            "summary": "Blocked by anti-bot / CAPTCHA challenge",
+            "url": raw_url,
+            "title": raw_title,
+        }
+
+    return None
+
+
+def _driver_is_dead(br: Any) -> bool:
+    fn = getattr(br, "is_alive", None)
+    if callable(fn):
+        try:
+            return fn() is False
+        except Exception:
+            return True
+    return False
+
+
+def _raise_driver_dead(br: Any, detail: str = "") -> None:
+    req = getattr(br, "_require_page", None)
+    if callable(req):
+        req()
+    last_url = str(getattr(br, "_last_url", "") or "")
+    last_title = str(getattr(br, "_last_title", "") or "")
+    started_at = getattr(br, "_started_at", None)
+    lived_s = max(0.0, time.time() - started_at) if isinstance(started_at, (int, float)) else 0.0
+    if started_at is not None or getattr(br, "_closed_mid_run", False):
+        raise BrowserPageClosedError(last_url=last_url, last_title=last_title, lived_s=lived_s, detail=detail)
+    raise BrowserNotStartedError("BrowserDriver.start() has not been called")
+
+
 def _is_transient_step_error(exc: BaseException) -> bool:
-    if isinstance(exc, NavigationError):
+    if isinstance(exc, (NavigationError, BrowserBlockedError, BrowserPageClosedError, BrowserNotStartedError)):
         return False
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in (429, 500, 502, 503, 504)
@@ -275,6 +365,8 @@ class Agent:
         self.step_trace: list[dict[str, Any]] = []
         self.last_outcome: str = ""
         self.last_reason: str = ""
+        self.last_error: str = ""
+        self._last_block: dict[str, str] | None = None
         self.last_verification: dict[str, Any] = {"passes": 0, "evidence": ""}
         self.awaiting_input: bool = False
         self.pending_ask: dict[str, Any] | None = None
@@ -434,6 +526,25 @@ class Agent:
             if not self.awaiting_input:
                 self.tel.stats.state = prev
 
+    def _check_blocked(self, snap: dict[str, Any] | None) -> None:
+        blk = detect_block_screen(snap)
+        if not blk:
+            return
+        self._last_block = blk
+        self.tel.emit(
+            "blocked",
+            blk["summary"],
+            block_kind=blk["kind"],
+            url=blk["url"],
+            title=blk["title"],
+        )
+        raise BrowserBlockedError(
+            blk["kind"],
+            blk["summary"],
+            url=blk["url"],
+            title=blk["title"],
+        )
+
     async def _hud_delay(self, el: dict | None) -> None:
         if el is None or not el.get("bbox"):
             return
@@ -483,6 +594,8 @@ class Agent:
         s.task, s.step, s.started, s.run_id = effective_task, 0, time.time(), run_id
         self.last_outcome = ""
         self.last_reason = ""
+        self.last_error = ""
+        self._last_block = None
         self.last_verification = {"passes": 0, "evidence": ""}
         self.tel.emit("task", effective_task, run_id=run_id, phase="start")
 
@@ -491,6 +604,7 @@ class Agent:
         outcome = "failed"
         reason = "unterminated"
         end_msg = "failed: unterminated"
+        extra_end_fields: dict[str, Any] = {}
 
         try:
             start_url = url or (playbook.start_url if playbook else None) or extract_url_from_intent(effective_task)
@@ -592,15 +706,82 @@ class Agent:
 
             outcome = "failed"
             reason = "step_budget"
-            end_msg = f"failed: step budget {self.cfg.max_steps} exhausted"
+            self.last_error = f"step budget {self.cfg.max_steps} exhausted"
+            end_msg = f"failed: {self.last_error}"
+            extra_end_fields = {"error": self.last_error}
             self.tel.set_state("error")
-            self.tel.emit("error", f"step budget {self.cfg.max_steps} exhausted")
+            self.tel.emit("error", self.last_error, reason="step_budget")
             return False
 
+        except BrowserBlockedError as exc:
+            outcome = "failed"
+            reason = f"blocked:{exc.kind}"
+            self.last_error = str(exc)
+            end_msg = f"failed:{reason} ({exc.summary})"
+            extra_end_fields = {
+                "block_kind": exc.kind,
+                "url": exc.url,
+                "title": exc.title,
+                "error": self.last_error,
+            }
+            self.tel.set_state("error")
+            self.tel.emit(
+                "error",
+                self.last_error,
+                reason=reason,
+                block_kind=exc.kind,
+                url=exc.url,
+                title=exc.title,
+            )
+            return False
+        except BrowserPageClosedError as exc:
+            outcome = "failed"
+            if self._last_block:
+                blk = self._last_block
+                reason = f"blocked:{blk['kind']}"
+                self.last_error = f"{blk['summary']} (window closed: {exc})"
+                end_msg = f"failed:{reason} ({blk['summary']}; window closed)"
+                extra_end_fields = {
+                    "block_kind": blk["kind"],
+                    "url": blk.get("url") or exc.last_url,
+                    "title": blk.get("title") or exc.last_title,
+                    "lived_s": exc.lived_s,
+                    "error": self.last_error,
+                }
+            else:
+                reason = "page_closed"
+                self.last_error = str(exc)
+                end_msg = f"failed:page_closed ({exc})"
+                extra_end_fields = {
+                    "url": exc.last_url,
+                    "title": exc.last_title,
+                    "lived_s": exc.lived_s,
+                    "error": self.last_error,
+                }
+            self.tel.set_state("error")
+            self.tel.emit(
+                "error",
+                self.last_error,
+                reason=reason,
+                url=extra_end_fields.get("url", ""),
+                title=extra_end_fields.get("title", ""),
+            )
+            return False
+        except BrowserNotStartedError as exc:
+            outcome = "failed"
+            reason = "driver_not_started"
+            self.last_error = str(exc)
+            end_msg = f"failed:driver_not_started ({exc})"
+            extra_end_fields = {"error": self.last_error}
+            self.tel.set_state("error")
+            self.tel.emit("error", self.last_error, reason="driver_not_started")
+            return False
         except NavigationError as exc:
             outcome = "failed"
             reason = "navigation"
+            self.last_error = str(exc)
             end_msg = f"failed:navigation ({exc.code} after {exc.attempts} attempts)"
+            extra_end_fields = {"url": exc.url, "code": exc.code, "attempts": exc.attempts, "error": self.last_error}
             self.tel.set_state("error")
             self.tel.emit(
                 "error",
@@ -614,9 +795,11 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             outcome = "failed"
             reason = f"error:{type(exc).__name__}"
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
             end_msg = f"failed:{type(exc).__name__}: {str(exc)[:140]}"
+            extra_end_fields = {"error": self.last_error}
             self.tel.set_state("error")
-            self.tel.emit("error", f"{type(exc).__name__}: {str(exc)[:200]}")
+            self.tel.emit("error", self.last_error, reason=reason)
             return False
         finally:
             self.last_outcome = outcome
@@ -632,6 +815,7 @@ class Agent:
                 reason=reason,
                 steps=step,
                 elapsed_s=round(s.elapsed(), 2),
+                **extra_end_fields,
             )
 
     async def _step_with_retry(self, task: str, step: int) -> str:
@@ -642,7 +826,7 @@ class Agent:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if attempt < len(backoffs) and _is_transient_step_error(exc):
+                if attempt < len(backoffs) and not _driver_is_dead(self.br) and _is_transient_step_error(exc):
                     self.tel.emit(
                         "warn",
                         f"transient step #{step} error (retry {attempt + 1}/{len(backoffs)}): {type(exc).__name__}",
@@ -685,6 +869,7 @@ class Agent:
             except Exception:
                 img2 = None
         self.tel.update_frame(snap2, img2)
+        self._check_blocked(snap2)
 
         full_text = str(snap2.get("full_text") or snap2.get("text") or "")
         low_full = full_text.lower()
@@ -779,6 +964,7 @@ class Agent:
             url=snap["url"],
             elements=len(snap["elements"]),
         )
+        self._check_blocked(snap)
 
         had_explicit_playbook = self.playbook is not None
         if self.playbook is None:
@@ -886,12 +1072,14 @@ class Agent:
                 self.tel.emit("warn", f"screenshot failed: {e}")
         self.tel.update_frame(snap, img_b64)
         self.tel.emit("observe", f'{len(snap["elements"])} elements @ {snap["url"][:60]}' + (" [img]" if img_b64 else ""))
+        self._check_blocked(snap)
 
         orient = await self._orient(task, snap)
         if orient.get("drift") and hasattr(self.br, "_focus_target_window"):
             await self.br.settle()
             snap = await self.br.snapshot()
             self.tel.update_frame(snap)
+            self._check_blocked(snap)
 
         decision, via = await self._decide(task, snap, img_b64, healing_hint=orient.get("healing_context", ""))
         if decision.get("done"):
@@ -920,6 +1108,7 @@ class Agent:
                 if hasattr(self.br, "wait_ready") and asyncio.iscoroutinefunction(self.br.wait_ready):
                     await asyncio.sleep(0.5)
                     snap_re = await self.br.snapshot()
+                    self._check_blocked(snap_re)
                     el_re = self._resolve_el(snap_re, el.get("name") or el.get("id"))
                     if el_re and not el_re.get("disabled"):
                         snap = snap_re
@@ -975,16 +1164,22 @@ class Agent:
         ok = await self._act(decision, task, snap)
         if not ok and self.awaiting_input:
             return "awaiting_input"
+        if _driver_is_dead(self.br):
+            _raise_driver_dead(self.br)
 
         settle_rep = None
         if hasattr(self.br, "settle_action") and asyncio.iscoroutinefunction(self.br.settle_action):
             settle_rep = await self.br.settle_action(before_probe, action=action_name)
         else:
             await self.br.settle()
+        if _driver_is_dead(self.br):
+            _raise_driver_dead(self.br)
 
         obs_pause = self.cfg.effective_step_delay()
         if obs_pause > 0:
             await asyncio.sleep(obs_pause)
+        if _driver_is_dead(self.br):
+            _raise_driver_dead(self.br)
 
         after = await self.br.snapshot()
         effect_kind = self._diff_effect(snap, after) if ok else "none"
@@ -993,6 +1188,8 @@ class Agent:
         if ok and effect_kind == "none" and action_name != "wait":
             if hasattr(self.br, "settle_action") and asyncio.iscoroutinefunction(self.br.settle_action):
                 settle_rep = await self.br.settle_action(before_probe, action=action_name, timeout_ms=4000, quiet_ms=350)
+                if _driver_is_dead(self.br):
+                    _raise_driver_dead(self.br)
                 after = await self.br.snapshot()
                 effect_kind = self._diff_effect(snap, after)
 
@@ -1005,6 +1202,7 @@ class Agent:
             except Exception:
                 after_img = None
         self.tel.update_frame(after, after_img)
+        self._check_blocked(after)
 
         changed = ok and (effect_kind != "none" or action_name == "wait")
         self.last_effect = bool(changed)
@@ -1218,9 +1416,11 @@ class Agent:
             self.tel.emit("act", f'click #{el_id} "{el["name"] if el else "?"}"')
             await self.br.click(el_id)
             return True
-        except NavigationError:
+        except (NavigationError, BrowserBlockedError, BrowserPageClosedError, BrowserNotStartedError):
             raise
         except Exception as e:  # noqa: BLE001
+            if _driver_is_dead(self.br):
+                _raise_driver_dead(self.br, str(e)[:120])
             self.tel.emit("error", f"act failed: {type(e).__name__}: {str(e)[:120]}")
             return False
 

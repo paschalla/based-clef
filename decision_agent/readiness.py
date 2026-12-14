@@ -301,6 +301,25 @@ async def probe_page_state(page: Any) -> dict[str, Any]:
     }
 
 
+def _is_closed_page_or_exc(page: Any, exc: BaseException | None = None) -> bool:
+    try:
+        fn = getattr(page, "is_closed", None)
+        if callable(fn) and fn() is True:
+            return True
+    except Exception:
+        return True
+    if exc is not None:
+        name = type(exc).__name__
+        msg = str(exc).lower()
+        if (
+            "targetclosed" in name.lower()
+            or "target closed" in msg
+            or "target page, context or browser has been closed" in msg
+        ):
+            return True
+    return False
+
+
 def _emit_ready(tel: Any, report: ReadyReport) -> ReadyReport:
     if tel is not None and hasattr(tel, "emit"):
         tel.emit("ready", report.reason, **report.to_dict())
@@ -328,6 +347,20 @@ async def wait_for_ui_ready(
             interactive=0,
             busy_markers=0,
             url="",
+            title="",
+        )
+        return _emit_ready(tel, rep)
+    if _is_closed_page_or_exc(page):
+        raw_url = getattr(page, "url", "")
+        rep = ReadyReport(
+            ready=False,
+            reason="error:page_closed",
+            elapsed_ms=0,
+            dom_quiet_ms=0,
+            net_inflight=0,
+            interactive=0,
+            busy_markers=0,
+            url=raw_url if isinstance(raw_url, str) else "",
             title="",
         )
         return _emit_ready(tel, rep)
@@ -366,6 +399,20 @@ async def wait_for_ui_ready(
         except Exception as exc:
             msg = str(exc)
             last_err = type(exc).__name__
+            if _is_closed_page_or_exc(page, exc):
+                raw_url = getattr(page, "url", "")
+                rep = ReadyReport(
+                    ready=False,
+                    reason="error:page_closed",
+                    elapsed_ms=elapsed_ms,
+                    dom_quiet_ms=int(last_probe.get("domQuietMs", 0)),
+                    net_inflight=inflight,
+                    interactive=int(last_probe.get("interactive", 0)),
+                    busy_markers=int(last_probe.get("busy", 0)),
+                    url=str(last_probe.get("url") or (raw_url if isinstance(raw_url, str) else "")),
+                    title=str(last_probe.get("title", "")),
+                )
+                return _emit_ready(tel, rep)
             if now >= deadline:
                 rep = ReadyReport(
                     ready=False,
@@ -481,6 +528,19 @@ async def settle_after_action(
                 break
             last_probe = probe
         except Exception as exc:
+            if _is_closed_page_or_exc(page, exc):
+                rep = ReadyReport(
+                    ready=False,
+                    reason="error:page_closed",
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    dom_quiet_ms=0,
+                    net_inflight=0,
+                    interactive=0,
+                    busy_markers=0,
+                    url=b_url,
+                    title=b_title,
+                )
+                return _emit_ready(tel, rep)
             if "Execution context was destroyed" in str(exc) or "navigation" in str(exc).lower():
                 reaction_seen = True
                 await asyncio.sleep(0.05)
@@ -533,7 +593,7 @@ async def settle_after_action(
     total_elapsed = int((time.monotonic() - t0) * 1000)
     final_rep = ReadyReport(
         ready=rep.ready and reaction_seen,
-        reason=rep.reason if reaction_seen else "timeout",
+        reason=rep.reason if (reaction_seen or rep.reason.startswith("error:")) else "timeout",
         elapsed_ms=total_elapsed,
         dom_quiet_ms=rep.dom_quiet_ms,
         net_inflight=rep.net_inflight,

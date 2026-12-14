@@ -128,7 +128,21 @@ async def _plain(rt, task: str, data: dict[str, str], url: str | None, playbook:
     with live:
         ok = await rt.run_task(task, data, url, playbook=playbook)
 
-    browser_open = rt.cfg.driver != "desktop" and getattr(rt.driver, "page", None) is not None
+    if not ok and not rt.agent.awaiting_input:
+        reason_lbl = rt.agent.last_reason or "failed"
+        detail_lbl = getattr(rt.agent, "last_error", "") or ""
+        if detail_lbl:
+            print(f"[{APP_NAME}] Task failed ({reason_lbl}): {detail_lbl}", file=sys.stderr)
+        else:
+            print(f"[{APP_NAME}] Task failed ({reason_lbl})", file=sys.stderr)
+
+    alive_fn = getattr(rt.driver, "is_alive", None)
+    if rt.cfg.driver == "desktop":
+        browser_open = False
+    elif callable(alive_fn):
+        browser_open = alive_fn() is True
+    else:
+        browser_open = getattr(rt.driver, "page", None) is not None
     should_hold = browser_open and not rt.cfg.headless and (rt.cfg.keep_open or not ok or rt.agent.awaiting_input)
     if should_hold:
         if rt.cfg.interactive:

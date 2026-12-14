@@ -176,6 +176,12 @@ flowchart TD
 - **Silent Hold (`Hold` / `Alt+H`)**: Freezes execution and cancels any in-flight model request immediately; releasing Hold re-observes the live screen cleanly from scratch.
 - **Window Boundary Isolation (`DesktopDriver`)**: Crops screenshots and blocks `xdotool` clicks outside the target application window so the agent can never click its own terminal or HUD.
 
+### Bot-Protected Sites & Cloudflare Turnstile
+
+- **Playwright CDP Detection**: `BrowserDriver` launches Chrome/Chromium under Playwright CDP control, which exposes browser automation signals (`--enable-automation`, `navigator.webdriver`). Bot-hardened login surfaces — including **Cloudflare Turnstile** (e.g. `dash.cloudflare.com/login`) and **Google / SSO automated-browser gates** (`accounts.google.com/v3/signin/rejected` — *"This browser or app may not be secure"*) — detect and block Playwright-driven Chrome.
+- **Fail-Fast Structured Reporting**: Based Clef never attempts to solve, click through, or wait out CAPTCHAs or anti-bot screens. It halts immediately and reports the exact cause across CLI `stderr`, `bclef trace`, and MCP JSON (`blocked:turnstile`, `blocked:oauth_rejected`, `blocked:bot_challenge`, or `page_closed` if the window closes mid-run — kept strictly distinct from `driver_not_started`).
+- **Supported Workaround**: For bot-protected dashboards and OAuth sign-in flows, do not rely on Playwright `BrowserDriver` alone. Drive a real user-launched browser via OS-level X11/AT-SPI input (`bclef run "..." --driver desktop --window "Google Chrome"` or MCP `desktop_task` on `DISPLAY=:0`), or complete sign-in manually in a non-Playwright browser session (e.g. over VNC).
+
 ---
 
 ## 🐍 Python SDK

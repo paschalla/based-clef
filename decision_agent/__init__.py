@@ -1,8 +1,15 @@
 """Based Clef (`based-clef` / `decision_agent`) — System 1 Computer-Use Engine."""
 from __future__ import annotations
 
-from .agent import Agent, load_secrets, redact_secret, save_secrets
-from .browser import BrowserDriver, ProfileLockedError, find_browser_executable
+from .agent import Agent, detect_block_screen, load_secrets, redact_secret, save_secrets
+from .browser import (
+    BrowserBlockedError,
+    BrowserDriver,
+    BrowserNotStartedError,
+    BrowserPageClosedError,
+    ProfileLockedError,
+    find_browser_executable,
+)
 from .core import (
     APP_NAME,
     BackendUnreachableError,
@@ -28,7 +35,10 @@ __all__ = [
     "APP_NAME",
     "Agent",
     "BackendUnreachableError",
+    "BrowserBlockedError",
     "BrowserDriver",
+    "BrowserNotStartedError",
+    "BrowserPageClosedError",
     "ClefClient",
     "Config",
     "HeuristicClefClient",
@@ -46,6 +56,7 @@ __all__ = [
     "Telemetry",
     "build",
     "compile_intent_fast",
+    "detect_block_screen",
     "extract_url_from_intent",
     "find_browser_executable",
     "is_sensitive_label",

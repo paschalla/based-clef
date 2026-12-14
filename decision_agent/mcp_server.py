@@ -149,8 +149,8 @@ async def _collect_final_and_screenshot(rt: Any, run_id: str) -> tuple[dict[str,
         snap = raw_snap if isinstance(raw_snap, dict) else {}
 
     final_info = {
-        "url": str(snap.get("url", "") or ""),
-        "title": str(snap.get("title", "") or ""),
+        "url": str(snap.get("url", "") or getattr(drv, "_last_url", "") or ""),
+        "title": str(snap.get("title", "") or getattr(drv, "_last_title", "") or ""),
         "text_excerpt": str(snap.get("text", "") or "")[:1500],
     }
 
@@ -263,6 +263,12 @@ def _format_task_response(
         "run_id": run_id,
         "backend": backend_obj,
     }
+    raw_err = getattr(ag, "last_error", "")
+    if not ok and isinstance(raw_err, str) and raw_err:
+        payload["error"] = raw_err
+    raw_blk = getattr(ag, "_last_block", None)
+    if not ok and isinstance(raw_blk, dict) and raw_blk:
+        payload["blocked"] = dict(raw_blk)
     pending_ask = getattr(ag, "pending_ask", None)
     if isinstance(pending_ask, dict) and pending_ask:
         payload["pending_ask"] = pending_ask

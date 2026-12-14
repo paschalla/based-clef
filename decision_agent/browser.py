@@ -18,6 +18,7 @@ from .core import _resolve_log_dir
 from .readiness import (
     NavigationError,
     ReadyReport,
+    _emit_ready,
     ensure_page_tracker,
     install_context_readiness,
     probe_page_state,
@@ -28,6 +29,60 @@ from .readiness import (
 
 class ProfileLockedError(RuntimeError):
     """Raised when the persistent Chrome profile is already locked by another browser instance."""
+
+
+class BrowserNotStartedError(RuntimeError):
+    """Raised when a BrowserDriver method is called before `start()` (or after `close()`)."""
+
+
+class BrowserPageClosedError(RuntimeError):
+    """Raised when the browser tab or window closed during an active session after `start()`."""
+
+    def __init__(
+        self,
+        *,
+        last_url: str = "",
+        last_title: str = "",
+        lived_s: float = 0.0,
+        detail: str = "",
+    ) -> None:
+        self.last_url = last_url
+        self.last_title = last_title
+        self.lived_s = round(max(0.0, float(lived_s)), 2)
+        self.detail = detail
+        where = ""
+        if last_title and last_url:
+            where = f" (last page: {last_title} @ {last_url})"
+        elif last_url or last_title:
+            where = f" (last page: {last_url or last_title})"
+        msg = f"Browser page/window closed during run after {self.lived_s:.1f}s{where}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        super().__init__(msg)
+
+
+class BrowserBlockedError(RuntimeError):
+    """Raised when the browser lands on an anti-bot challenge or automated-browser rejection screen."""
+
+    def __init__(self, kind: str, summary: str, *, url: str = "", title: str = "") -> None:
+        self.kind = kind
+        self.summary = summary
+        self.url = url
+        self.title = title
+        where = f" @ {url}" if url else ""
+        super().__init__(f"{summary}{where}")
+
+
+def _page_is_closed(page: Any) -> bool:
+    if page is None:
+        return True
+    try:
+        fn = getattr(page, "is_closed", None)
+        if callable(fn):
+            return fn() is True
+    except Exception:
+        return True
+    return False
 
 
 # Collect visible, interactive elements (excluding <clef-hud>) and tag them with data-da-id.
@@ -146,6 +201,42 @@ _SNAPSHOT_JS = r"""
   const text = rawBodyText.slice(0, 1500);
   const full_text = rawBodyText.slice(0, 4000);
 
+  const blockSignals = [];
+  try {
+    const isBoxVisible = (node, minW, minH) => {
+      if (!node || !node.getBoundingClientRect) return false;
+      const br = node.getBoundingClientRect();
+      if (br.width < minW || br.height < minH) return false;
+      const st = getComputedStyle(node);
+      return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0;
+    };
+    for (const ifr of document.querySelectorAll('iframe')) {
+      const src = String(ifr.getAttribute('src') || ifr.src || '').toLowerCase();
+      const titleAttr = String(ifr.getAttribute('title') || '').toLowerCase();
+      if (
+        (src.includes('challenges.cloudflare.com') || src.includes('/cdn-cgi/challenge-platform') || src.includes('turnstile'))
+        && isBoxVisible(ifr, 20, 20)
+      ) {
+        if (!blockSignals.includes('cf_turnstile_iframe')) blockSignals.push('cf_turnstile_iframe');
+      }
+      if (
+        ((src.includes('google.com/recaptcha') && src.includes('bframe'))
+          || (src.includes('hcaptcha.com') && (src.includes('challenge') || titleAttr.includes('challenge'))))
+        && isBoxVisible(ifr, 100, 100)
+      ) {
+        if (!blockSignals.includes('captcha_challenge_iframe')) blockSignals.push('captcha_challenge_iframe');
+      }
+    }
+    if (document.querySelector('#challenge-running, #challenge-error-text, #cf-chl-widget-error')) {
+      blockSignals.push('cf_challenge_dom');
+    } else {
+      const cfBox = document.querySelector('#challenge-form, .cf-turnstile, [id^="cf-chl-widget"]');
+      if (cfBox && isBoxVisible(cfBox, 20, 20)) {
+        blockSignals.push('cf_challenge_dom');
+      }
+    }
+  } catch (_e) {}
+
   return {
     elements: out,
     text,
@@ -155,6 +246,7 @@ _SNAPSHOT_JS = r"""
     scroll: [Math.round(scrollY), Math.round(Math.max(0, document.documentElement.scrollHeight - innerHeight))],
     viewport: [innerWidth, innerHeight],
     disabled_buttons: disabledButtons,
+    block_signals: blockSignals,
     _mut_n: (window.__clefMut && window.__clefMut.n) || 0
   };
 }
@@ -274,18 +366,66 @@ class BrowserDriver:
         self.context: BrowserContext | None = None
         self.page: Page | None = None
         self._started_at: float | None = None
+        self._closed_mid_run: bool = False
+        self._closing: bool = False
+        self._last_url: str = ""
+        self._last_title: str = ""
         self._profile_label: str = "ephemeral"
         self.last_ready: ReadyReport | None = None
         self.ready_history_ms: list[int] = []
+
+    def _record_page_meta(self, url: str = "", title: str = "") -> None:
+        if url and url != "about:blank":
+            self._last_url = str(url)
+        if title:
+            self._last_title = str(title)
+
+    def _make_page_closed_error(self, detail: str = "") -> BrowserPageClosedError:
+        lived_s = max(0.0, time.time() - self._started_at) if self._started_at is not None else 0.0
+        return BrowserPageClosedError(
+            last_url=self._last_url,
+            last_title=self._last_title,
+            lived_s=lived_s,
+            detail=detail,
+        )
+
+    def _require_page(self) -> Page:
+        if self.page is not None and not _page_is_closed(self.page):
+            if self.browser is not None and hasattr(self.browser, "is_connected") and callable(self.browser.is_connected):
+                try:
+                    if self.browser.is_connected() is False:
+                        self._closed_mid_run = True
+                        self.page = None
+                        raise self._make_page_closed_error("browser disconnected")
+                except BrowserPageClosedError:
+                    raise
+                except Exception:
+                    pass
+            return self.page
+
+        if self.context is not None and getattr(self.context, "pages", None):
+            try:
+                open_pages = [p for p in self.context.pages if not _page_is_closed(p)]
+            except Exception:
+                open_pages = []
+            if open_pages:
+                self.page = open_pages[-1]
+                return self.page
+
+        self.page = None
+        if self._started_at is not None or self._closed_mid_run:
+            self._closed_mid_run = True
+            raise self._make_page_closed_error()
+        raise BrowserNotStartedError("BrowserDriver.start() has not been called")
 
     def is_alive(self) -> bool:
         if self.page is None:
             return False
         try:
-            if hasattr(self.page, "is_closed") and callable(self.page.is_closed) and self.page.is_closed():
+            if _page_is_closed(self.page):
                 return False
             if self.browser is not None and hasattr(self.browser, "is_connected") and callable(self.browser.is_connected):
-                if not self.browser.is_connected():
+                if self.browser.is_connected() is False:
                     return False
         except Exception:
             return False
@@ -305,11 +445,26 @@ class BrowserDriver:
         ensure_page_tracker(page)
 
         def _on_close(*_args: Any) -> None:
+            try:
+                closed_url = getattr(page, "url", "")
+                if isinstance(closed_url, str) and closed_url and closed_url != "about:blank":
+                    self._last_url = closed_url
+            except Exception:
+                pass
             if self.context and getattr(self.context, "pages", None):
-                open_pages = [p for p in self.context.pages if not p.is_closed()]
+                open_pages = [p for p in self.context.pages if not _page_is_closed(p)]
                 self.page = open_pages[-1] if open_pages else None
             elif self.page is page:
                 self.page = None
+            if self.page is None and self._started_at is not None and not self._closing:
+                self._closed_mid_run = True
+                if self.tel is not None:
+                    self.tel.emit(
+                        "warn",
+                        f"browser page closed ({self._last_url or 'about:blank'})",
+                        url=self._last_url,
+                        title=self._last_title,
+                    )
 
         try:
             page.on("close", _on_close)
@@ -424,6 +579,10 @@ class BrowserDriver:
         await self._run_page_hooks(self.page)
 
         self._started_at = time.time()
+        self._closed_mid_run = False
+        self._closing = False
+        self._last_url = initial_url or ""
+        self._last_title = ""
         surface = os.environ.get("BASED_CLEF_SURFACE") or ("test" if "PYTEST_CURRENT_TEST" in os.environ else self.surface)
         rec = {
             "t": round(self._started_at, 3),
@@ -444,6 +603,7 @@ class BrowserDriver:
     async def close(self, reason: str = "shutdown") -> None:
         was_started = self._started_at is not None or self.context is not None or self.browser is not None
         lived_s = round(max(0.0, time.time() - self._started_at), 3) if self._started_at else 0.0
+        self._closing = True
         try:
             if self.context is not None:
                 try:
@@ -463,6 +623,8 @@ class BrowserDriver:
         finally:
             self.page = self.browser = self.context = self._pw = None
             self._started_at = None
+            self._closed_mid_run = False
+            self._closing = False
             if was_started:
                 rec = {
                     "t": round(time.time(), 3),
@@ -475,8 +637,24 @@ class BrowserDriver:
                 if self.tel is not None:
                     self.tel.emit("close", f"browser closed ({reason}, {lived_s:.2f}s)", **rec)
 
+    def _emit_closed_ready_report(self) -> ReadyReport:
+        rep = ReadyReport(
+            ready=False,
+            reason="error:page_closed",
+            elapsed_ms=0,
+            dom_quiet_ms=0,
+            net_inflight=0,
+            interactive=0,
+            busy_markers=0,
+            url=self._last_url,
+            title=self._last_title,
+        )
+        _emit_ready(self.tel, rep)
+        self._record_ready(rep)
+        return rep
+
     async def goto(self, url: str, *, timeout_ms: int = 15000, quiet_ms: int = 500, retries: int = 3) -> ReadyReport:
-        assert self.page is not None, "BrowserDriver not started"
+        page = self._require_page()
         all_backoffs = (0.5, 1.5, 4.0)
         backoffs = all_backoffs[: max(0, retries)]
         last_exc: Exception | None = None
@@ -486,19 +664,25 @@ class BrowserDriver:
         for idx in range(len(backoffs) + 1):
             attempts = idx + 1
             try:
-                await self.page.goto(url, wait_until="commit", timeout=timeout_ms)
-                await self._run_page_hooks(self.page)
+                page = self._require_page()
+                await page.goto(url, wait_until="commit", timeout=timeout_ms)
+                await self._run_page_hooks(page)
                 rep = await wait_for_ui_ready(
-                    self.page,
+                    page,
                     timeout_ms=timeout_ms,
                     quiet_ms=quiet_ms,
                     min_interactive=1,
                     allow_empty=False,
                     tel=self.tel,
                 )
+                self._record_page_meta(rep.url or url, rep.title)
                 self._record_ready(rep)
                 return rep
+            except (BrowserNotStartedError, BrowserPageClosedError):
+                raise
             except Exception as exc:
+                if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                    raise self._make_page_closed_error(str(exc)[:120]) from exc
                 last_exc = exc
                 last_code = _extract_nav_error_code(exc)
                 if self.tel is not None:
@@ -528,6 +712,8 @@ class BrowserDriver:
         min_interactive: int = 1,
         allow_empty: bool = False,
     ) -> ReadyReport:
+        if (self.page is None or _page_is_closed(self.page)) and (self._started_at is not None or self._closed_mid_run):
+            return self._emit_closed_ready_report()
         rep = await wait_for_ui_ready(
             self.page,
             timeout_ms=timeout_ms,
@@ -536,11 +722,12 @@ class BrowserDriver:
             allow_empty=allow_empty,
             tel=self.tel,
         )
+        self._record_page_meta(rep.url, rep.title)
         self._record_ready(rep)
         return rep
 
     async def probe_before_action(self) -> dict[str, Any]:
-        if self.page is None:
+        if self.page is None or _page_is_closed(self.page):
             return {}
         st = await probe_page_state(self.page)
         st["_page_id"] = id(self.page)
@@ -556,6 +743,8 @@ class BrowserDriver:
     ) -> ReadyReport:
         # Give popup/new-tab event handlers a brief yield if a click opened target=_blank
         await asyncio.sleep(0.03)
+        if (self.page is None or _page_is_closed(self.page)) and (self._started_at is not None or self._closed_mid_run):
+            return self._emit_closed_ready_report()
         rep = await settle_after_action(
             self.page,
             before,
@@ -564,50 +753,69 @@ class BrowserDriver:
             action=action,
             tel=self.tel,
         )
+        self._record_page_meta(rep.url, rep.title)
         self._record_ready(rep)
         return rep
 
     async def snapshot(self) -> dict[str, Any]:
-        assert self.page is not None, "BrowserDriver not started"
+        page = self._require_page()
         for attempt in range(3):
             try:
-                return await self.page.evaluate(_SNAPSHOT_JS, self.max_elements)
+                snap = await page.evaluate(_SNAPSHOT_JS, self.max_elements)
+                if isinstance(snap, dict):
+                    self._record_page_meta(str(snap.get("url", "") or ""), str(snap.get("title", "") or ""))
+                return snap
+            except (BrowserNotStartedError, BrowserPageClosedError):
+                raise
             except Exception as exc:
                 msg = str(exc)
-                transient = (
-                    "Execution context was destroyed" in msg
-                    or "TargetClosed" in type(exc).__name__
+                closed_err = (
+                    "TargetClosed" in type(exc).__name__
                     or "target closed" in msg.lower()
+                    or "Target page, context or browser has been closed" in msg
+                )
+                transient = (
+                    closed_err
+                    or "Execution context was destroyed" in msg
                     or "Cannot find context" in msg
                 )
                 if transient and attempt < 2:
                     await self.settle()
-                    if self.context and getattr(self.context, "pages", None) and self.page.is_closed():
-                        open_pages = [p for p in self.context.pages if not p.is_closed()]
-                        if open_pages:
-                            self.page = open_pages[-1]
+                    page = self._require_page()
                     continue
+                if (closed_err or not self.is_alive()) and (self._started_at is not None or self._closed_mid_run):
+                    raise self._make_page_closed_error(str(exc)[:120]) from exc
                 raise
         raise RuntimeError("Unreachable snapshot loop")
 
     async def screenshot_b64(self, quality: int = 60) -> str:
-        assert self.page is not None, "BrowserDriver not started"
+        page = self._require_page()
         q = max(1, min(100, quality))
-        data = await self.page.screenshot(type="jpeg", quality=q)
+        try:
+            data = await page.screenshot(type="jpeg", quality=q)
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
+            raise
         return base64.b64encode(data).decode("ascii").strip()
 
     async def save_screenshot(self, path: Path, quality: int = 70) -> str:
-        assert self.page is not None, "BrowserDriver not started"
+        page = self._require_page()
         path.parent.mkdir(parents=True, exist_ok=True)
         q = max(1, min(100, quality))
-        data = await self.page.screenshot(type="jpeg", quality=q)
+        try:
+            data = await page.screenshot(type="jpeg", quality=q)
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
+            raise
         path.write_bytes(data)
         return str(path)
 
     # -- actions ----------------------------------------------------------
     def _loc(self, el_id: int):
-        assert self.page is not None, "BrowserDriver not started"
-        return self.page.locator(f'[data-da-id="{el_id}"]')
+        page = self._require_page()
+        return page.locator(f'[data-da-id="{el_id}"]')
 
     async def highlight_element(self, el_id: int) -> None:
         if self.headless or not self.highlight or self.highlight_delay <= 0 or not self.page:
@@ -639,7 +847,9 @@ class BrowserDriver:
         loc = self._loc(el_id)
         try:
             await loc.click(timeout=5000)
-        except Exception:
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
             await loc.click(timeout=5000, force=True)
 
     async def fill(self, el_id: int, text: str) -> None:
@@ -649,35 +859,50 @@ class BrowserDriver:
             tag = await loc.evaluate("el => el.tagName ? el.tagName.toLowerCase() : ''")
         except Exception:
             tag = ""
-        if tag == "select":
-            try:
-                await loc.select_option(label=text, timeout=3000)
-                return
-            except Exception:
-                await loc.select_option(value=text, timeout=3000)
-                return
-        await loc.fill(text, timeout=5000)
+        try:
+            if tag == "select":
+                try:
+                    await loc.select_option(label=text, timeout=3000)
+                    return
+                except Exception:
+                    await loc.select_option(value=text, timeout=3000)
+                    return
+            await loc.fill(text, timeout=5000)
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
+            raise
 
     async def press(self, key: str = "Enter", el_id: int | None = None) -> None:
-        assert self.page is not None, "BrowserDriver not started"
-        if el_id is not None:
-            await self.highlight_element(el_id)
-            await self._loc(el_id).press(key, timeout=4000)
-        else:
-            await self.page.keyboard.press(key)
+        page = self._require_page()
+        try:
+            if el_id is not None:
+                await self.highlight_element(el_id)
+                await self._loc(el_id).press(key, timeout=4000)
+            else:
+                await page.keyboard.press(key)
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
+            raise
 
     async def scroll(self, dy: int = 600) -> None:
-        assert self.page is not None, "BrowserDriver not started"
+        page = self._require_page()
         try:
-            vp = getattr(self.page, "viewport_size", None)
+            vp = getattr(page, "viewport_size", None)
             if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
-                await self.page.mouse.move(int(vp["width"]) // 2, int(vp["height"]) // 2)
+                await page.mouse.move(int(vp["width"]) // 2, int(vp["height"]) // 2)
         except Exception:
             pass
-        await self.page.mouse.wheel(0, dy)
+        try:
+            await page.mouse.wheel(0, dy)
+        except Exception as exc:
+            if (self._started_at is not None or self._closed_mid_run) and not self.is_alive():
+                raise self._make_page_closed_error(str(exc)[:120]) from exc
+            raise
         # Fallback for custom overflow containers or non-wheeled windows
         try:
-            await self.page.evaluate(
+            await page.evaluate(
                 """(dy) => {
                   const sc = document.scrollingElement || document.documentElement;
                   if (sc && sc.scrollHeight > sc.clientHeight) { return; }
@@ -695,7 +920,7 @@ class BrowserDriver:
             pass
 
     async def settle(self) -> None:
-        if self.page is None:
+        if self.page is None or _page_is_closed(self.page):
             return
         try:
             rep = await wait_for_ui_ready(

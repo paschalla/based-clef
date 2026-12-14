@@ -50,3 +50,6 @@ Every agent and Pull Request must pass verification before merging:
    - Preserve existing comments and docstrings.
 5. **Clef Decision Model Reference**:
    - Detailed schema constraints, choice criteria invariants (`>= 2` items), and target parsing rules are documented in [`docs/clef_ref.md`](docs/clef_ref.md) (symlinked at [`clef_ref.md`](clef_ref.md)).
+6. **Bot-Protected Sites & Driver Lifecycle Errors**:
+   - Keep `BrowserNotStartedError` (`driver_not_started`), `BrowserPageClosedError` (`page_closed` / readiness `error:page_closed`), and `BrowserBlockedError` (`blocked:turnstile`, `blocked:oauth_rejected`, `blocked:bot_challenge`) strictly separated — never report a mid-run tab close or anti-bot rejection as `"BrowserDriver not started"`.
+   - Playwright-driven Chrome (`BrowserDriver`) is detectable as automated and is blocked by **Cloudflare Turnstile** (`dash.cloudflare.com/login`) and **Google OAuth automated-browser checks** (`/v3/signin/rejected`). Never attempt to solve or click through challenges; use `DesktopDriver` (`bclef run ... --driver desktop --window "Google Chrome"` / MCP `desktop_task` on `DISPLAY=:0`) or a real user-driven browser session instead.

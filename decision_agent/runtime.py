@@ -242,7 +242,12 @@ class Runtime:
 
     async def ensure_started(self) -> bool:
         if hasattr(self.driver, "is_alive") and callable(self.driver.is_alive):
-            if getattr(self.driver, "page", None) is not None and not self.driver.is_alive():
+            has_session = (
+                getattr(self.driver, "page", None) is not None
+                or getattr(self.driver, "_started_at", None) is not None
+                or getattr(self.driver, "context", None) is not None
+            )
+            if has_session and not self.driver.is_alive():
                 await _close_driver_compat(self.driver, reason="relaunch")
             if getattr(self.driver, "page", None) is None:
                 await self.driver.start()
@@ -314,6 +319,7 @@ class Runtime:
                 early_reason = f"backend_unreachable:{e.backend}"
                 self.agent.last_outcome = "failed"
                 self.agent.last_reason = early_reason
+                self.agent.last_error = str(e)[:240]
                 self.tel.set_state("error")
                 self.tel.emit("error", str(e)[:240], reason="backend_unreachable", backend=e.backend)
                 return False
@@ -321,6 +327,7 @@ class Runtime:
                 early_reason = f"startup_error:{type(e).__name__}"
                 self.agent.last_outcome = "failed"
                 self.agent.last_reason = early_reason
+                self.agent.last_error = f"{type(e).__name__}: {str(e)[:200]}"
                 self.tel.set_state("error")
                 self.tel.emit("error", f"{type(e).__name__}: {str(e)[:200]}")
                 return False

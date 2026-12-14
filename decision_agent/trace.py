@@ -144,6 +144,8 @@ def summarize_run(run_id: str = "last", log_dir: Path | None = None) -> dict[str
     task_msg = ""
     outcome = "running"
     reason = ""
+    error_detail = ""
+    block_kind = ""
     evidence = ""
     backend: dict[str, Any] = {}
     last_ready_ms: int | None = None
@@ -175,8 +177,19 @@ def summarize_run(run_id: str = "last", log_dir: Path | None = None) -> dict[str
                 raw_out = str(ev.get("outcome") or msg or "done")
                 reason = str(ev.get("reason") or "")
                 outcome = "awaiting_input" if reason == "awaiting_input" else raw_out
+                if ev.get("error") and not error_detail:
+                    error_detail = str(ev.get("error"))
+                if ev.get("block_kind") and not block_kind:
+                    block_kind = str(ev.get("block_kind"))
             elif msg.lower().startswith(("complete", "stopped", "failed")):
                 outcome = msg
+        elif kind == "blocked":
+            block_kind = str(ev.get("block_kind") or block_kind)
+            error_detail = str(ev.get("msg") or error_detail)
+        elif kind == "error":
+            error_detail = str(ev.get("msg") or error_detail)
+            if ev.get("block_kind"):
+                block_kind = str(ev.get("block_kind"))
         elif kind == "ready":
             ms = ev.get("elapsed_ms")
             if isinstance(ms, (int, float)):
@@ -218,12 +231,13 @@ def summarize_run(run_id: str = "last", log_dir: Path | None = None) -> dict[str
                 reason = str(ev.get("prompt") or ev.get("ask_kind") or "")
 
     elapsed_s = round(max(0.0, (t_end - t_start)), 2) if (t_start is not None and t_end is not None) else 0.0
-    return {
+    out_summary: dict[str, Any] = {
         "run_id": resolved_id,
         "found": True,
         "task": task_msg,
         "outcome": outcome,
         "reason": reason,
+        "error": error_detail,
         "evidence": evidence,
         "backend": backend,
         "elapsed_s": elapsed_s,
@@ -232,6 +246,9 @@ def summarize_run(run_id: str = "last", log_dir: Path | None = None) -> dict[str
         "steps": ordered_steps,
         "event_count": len(events),
     }
+    if block_kind:
+        out_summary["block_kind"] = block_kind
+    return out_summary
 
 
 def _render_rich(summary: dict[str, Any], *, summary_only: bool = False, console: Any = None) -> None:
@@ -268,6 +285,8 @@ def _render_rich(summary: dict[str, Any], *, summary_only: bool = False, console
         hdr_lines.append(f"[bold]Task:[/bold] {summary['task']}")
     if summary.get("reason"):
         hdr_lines.append(f"[bold]Reason:[/bold] {summary['reason']}")
+    if summary.get("error"):
+        hdr_lines.append(f"[bold]Error:[/bold] {str(summary['error'])[:240]}")
     if summary.get("evidence"):
         hdr_lines.append(f"[bold]Evidence:[/bold] {summary['evidence'][:240]}")
     hdr_lines.append(
